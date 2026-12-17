@@ -39,3 +39,7 @@ Desktop.ini
 
 # Local prompt scratch
 promt.md
+
+# CLion / local build trees
+**/cmake-build-*/
+bar-face/*.log

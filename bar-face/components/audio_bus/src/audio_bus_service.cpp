@@ -150,9 +150,32 @@ bool AudioBusService::initCodec() {
         return false;
     }
 
+    dacVolume_ = kDacVolume;
     ESP_LOGI(TAG, "ES8311 configured: mic=+%d dB dac_vol=0x%02X",
-             kMicGainDb, kDacVolume);
+             kMicGainDb, dacVolume_);
     return true;
+}
+
+bool AudioBusService::setDacVolume(uint8_t reg) {
+    if (!isReady()) {
+        return false;
+    }
+    if (es8311_set_dac_volume(reg) != ESP_OK) {
+        return false;
+    }
+    dacVolume_ = reg;
+    ESP_LOGI(TAG, "dac_vol=0x%02X (%u)", dacVolume_, static_cast<unsigned>(dacVolume_));
+    return true;
+}
+
+bool AudioBusService::adjustDacVolume(int delta) {
+    int next = static_cast<int>(dacVolume_) + delta;
+    if (next < 0) {
+        next = 0;
+    } else if (next > 255) {
+        next = 255;
+    }
+    return setDacVolume(static_cast<uint8_t>(next));
 }
 
 // ── Service lifecycle ──────────────────────────────────────────────────

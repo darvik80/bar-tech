@@ -1,12 +1,4 @@
-## IDF Component Manager Manifest File
+## Framework components come from EXTRA_COMPONENT_DIRS (see root CMakeLists.txt).
+## Managed deps pull transitively via embed_display / voice_detection / etc.
 dependencies:
   idf: ">=5.5"
-  embed:
-    git: https://gitea.darvik.synology.me:8443/darvik/embed-framework.git
-    path: components/embed
-  embed_core:
-    git: https://gitea.darvik.synology.me:8443/darvik/embed-framework.git
-    path: components/embed_core
-  cogitor_iot:
-    git: https://gitea.darvik.synology.me:8443/darvik/embed-framework.git
-    path: components/cogitor_iot

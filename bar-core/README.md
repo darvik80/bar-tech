@@ -1,10 +1,49 @@
 # bar-core
 
-Rust business service for bar-tech: MQTT external plugin, Opus UDP sessions, STT/TTS (local|cloud), RAG, OpenAI-compatible LLM dialog, pour stub tool.
+Rust business service for bar-tech. Connects to **iot-platform-go as an external MQTT plugin** (rules bus), runs Opus UDP sessions, STT/TTS (local|cloud), RAG, OpenAI-compatible LLM dialog, pour stub.
+
+See platform docs: `iot-platform-go/docs/ru/08-external-plugins.md`.
+
+## External plugin wiring
+
+```
+bar-core  ──MQTT──►  iot-platform broker
+  sub  {rules_bus}/events/{account_slug}/{product}/#
+  pub  {rules_bus}/commands/{account_slug}/{product}/{device}/rpc
+       {rules_bus}/commands/{account_slug}/{product}/{device}/attributes/desired
+```
+
+Username always `extplg_{account_slug}_{plugin_id}` (ACL scoped to that account).
+
+### Register
+
+**A. Auto (preferred for first run)**
+
+1. Copy `config.example.yaml` → `config.yaml`
+2. Set `mqtt.platform_url` (e.g. `https://iot.cogitor.dev`)
+3. Put admin JWT in env:
+
+```powershell
+$env:IOT_ADMIN_TOKEN = "<admin jwt>"
+```
+
+4. Start bar-core — it `POST /api/v1/plugins/external` and overwrites broker/user/pass from the response.
+
+**B. Manual**
+
+Settings → External Plugins → Add `bar-core`, copy `mqtt_user` / `mqtt_pass` into yaml (password shown once). Or:
+
+```bash
+curl -s -X POST https://iot.cogitor.dev/api/v1/plugins/external \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"id":"bar-core","name":"bar-core","description":"bartender voice core"}'
+```
+
+New password: `POST .../plugins/external/bar-core/regenerate-mqtt`.
 
 ## Build
 
-Requires CMake (for bundled libopus):
+Requires CMake (bundled libopus):
 
 ```powershell
 $env:OPUS_BUNDLED = "1"
@@ -16,12 +55,13 @@ cargo build -p bar-core
 ```powershell
 copy config.example.yaml config.yaml
 # edit mqtt / advertise_ip / paths / keys
-$env:OPENAI_API_KEY = "sk-..."
 $env:OPUS_BUNDLED = "1"
+# optional first-time register:
+# $env:IOT_ADMIN_TOKEN = "..."
 cargo run -p bar-core
 ```
 
-Config path can be passed as argv: `cargo run -p bar-core -- path\to\config.yaml`
+Config path: `cargo run -p bar-core -- path\to\config.yaml`
 
 ## HTTP
 

@@ -1,6 +1,8 @@
 # bar-tech
 
-Monorepo for the virtual bartender: ESP32-S3 face/voice device (`bar-face`) and Rust business core (`bar-core`). Device connectivity goes through the external [iot-platform](https://github.com/) (MQTT rules bus). Cloud LLM/STT/TTS use OpenAI-compatible APIs; local STT/TTS use whisper.cpp + Piper.
+Lives under **embed-dev** (`embed-dev/bar-tech/`). ESP32-S3 face/voice (`bar-face`) + Rust business core (`bar-core`). Device cloud path: Cogitor **iot-platform** MQTT (see `docs/`). Firmware uses sibling `../embed-framework` (`embed_display` ≥ **v1.4.0**).
+
+Hardware bring-up (YD-ESP32-S3 + GC9A01): [`bar-face/HARDWARE.md`](bar-face/HARDWARE.md).
 
 ## Modules
 

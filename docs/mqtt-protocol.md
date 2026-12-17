@@ -1,14 +1,15 @@
 # MQTT Protocol — bar-core ↔ iot-platform ↔ bar-face
 
-bar-core registers as an **external plugin** on iot-platform and uses the rules bus.
+bar-core is an **iot-platform-go external plugin** (MQTT rules bus only).  
+Username: `extplg_{account_slug}_{plugin_id}`. See `bar-core/README.md` + platform `docs/ru/08-external-plugins.md`.
 
-Typical patterns (align with your platform account slug):
+Topics (account slug required — ACL rejects bare `#`):
 
-- Subscribe: `platform/v1/events/{account_slug}/{product_id}/#` or `platform/v1/events/{product_id}/#`
-- Publish RPC: `platform/v1/commands/{product_id}/{device_id}/rpc`
-- Publish attrs: `platform/v1/commands/{product_id}/{device_id}/attributes/desired`
+- Subscribe: `{rules_bus}/events/{account_slug}/{product_id}/#`
+- Publish RPC: `{rules_bus}/commands/{account_slug}/{product_id}/{device_id}/rpc`
+- Publish attrs: `{rules_bus}/commands/{account_slug}/{product_id}/{device_id}/attributes/desired`
 
-Configure `mqtt.events_prefix` and `mqtt.commands_prefix` in `bar-core` config to match the live broker.
+`config.yaml` → `mqtt.*`. Optional auto-register: `platform_url` + env `IOT_ADMIN_TOKEN`.
 
 ## Events (device → plugin)
 

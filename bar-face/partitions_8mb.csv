@@ -1,0 +1,10 @@
+# ESP-IDF Partition Table — 8 MB flash (YD-ESP32-S3 N8R8)
+# Name,   Type, SubType, Offset,  Size,     Flags
+nvs,      data, nvs,     0x9000,  0x6000,
+otadata,  data, ota,     0xf000,  0x2000,
+phy_init, data, phy,     0x11000, 0x1000,
+# Single app slot (~3.75 MB) — fits bar-face without dual-OTA
+factory,  app,  factory, 0x20000, 0x3C0000,
+# Room for future smaller wake models / assets
+storage,  data, spiffs,  0x3E0000,0x400000,
+fctry,    data, nvs,     0x7E0000,0x20000,

@@ -2,7 +2,7 @@
 
 #include "embed/embed.hpp"
 #include "embed/state_machine.hpp"
-#include "embed_core/mqtt_service.hpp"
+#include "embed_mqtt/mqtt_service.hpp"
 #include "cogitor_iot/cogitor_iot_service.hpp"
 #include "voice_detection/voice_detection_service.hpp"
 #include "display/display_service.hpp"

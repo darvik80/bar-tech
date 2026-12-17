@@ -3,7 +3,7 @@
 #include "embed/embed.hpp"
 #include "embed_core/wifi_service.hpp"
 #include "embed_core/metrics_service.hpp"
-#include "embed_core/mqtt_service.hpp"
+#include "embed_mqtt/mqtt_service.hpp"
 #include "voice_detection/voice_detection_service.hpp"
 
 #include "esp_log.h"
@@ -64,7 +64,9 @@ private:
     }
 
     static void onMqttMessage(const embed::MqttMessageReceived& msg, void* /*ctx*/) {
-        ESP_LOGD("Monitor", "MQTT MSG: topic=%s len=%u", msg.topic.c_str(), msg.payload.size());
+        ESP_LOGD("Monitor", "MQTT MSG: topic=%s len=%u", msg.topic.c_str(),
+                 static_cast<unsigned>(msg.payload.len));
+        const_cast<embed::payload_ref&>(msg.payload).free();
     }
 
     static void onWakeWordDetected(const embed::audio::WakeWordDetected& msg, void* /*ctx*/) {

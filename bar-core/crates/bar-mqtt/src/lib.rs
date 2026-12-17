@@ -1,6 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use bar_config::MqttConfig;
 use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, QoS};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -22,9 +23,30 @@ pub struct MqttPlugin {
 }
 
 impl MqttPlugin {
-    pub async fn connect(cfg: MqttConfig) -> Result<(Self, mpsc::Receiver<MqttEvent>)> {
+    /// Optionally register with iot-platform (`platform_url` + admin JWT env),
+    /// then connect and subscribe to the account rules-bus events.
+    pub async fn connect(mut cfg: MqttConfig) -> Result<(Self, mpsc::Receiver<MqttEvent>)> {
+        if let Some(reg) = try_register(&cfg).await? {
+            apply_registration(&mut cfg, reg)?;
+        }
+
+        let slug = cfg.account_slug_resolved()?;
+        let events = cfg.events_topic()?;
+        info!(
+            plugin = %cfg.plugin_id,
+            account = %slug,
+            product = %cfg.product_id,
+            user = %cfg.username,
+            %events,
+            "iot-platform external plugin"
+        );
+
         let (host, port) = parse_broker(&cfg.broker)?;
-        let mut opts = MqttOptions::new(&cfg.plugin_id, host, port);
+        let mut opts = MqttOptions::new(
+            format!("extplg_{}", cfg.plugin_id),
+            host,
+            port,
+        );
         opts.set_keep_alive(Duration::from_secs(30));
         opts.set_clean_session(true);
         if !cfg.username.is_empty() {
@@ -32,12 +54,11 @@ impl MqttPlugin {
         }
 
         let (client, mut eventloop) = AsyncClient::new(opts, 64);
-        let sub = expand_product(&cfg.events_subscribe, &cfg.product_id);
         client
-            .subscribe(&sub, QoS::AtLeastOnce)
+            .subscribe(&events, QoS::AtLeastOnce)
             .await
             .context("mqtt subscribe")?;
-        info!(topic = %sub, "mqtt subscribed");
+        info!(topic = %events, "mqtt subscribed");
 
         let (tx, rx) = mpsc::channel(128);
         tokio::spawn(async move {
@@ -85,7 +106,7 @@ impl MqttPlugin {
         let id = self.rpc_id.fetch_add(1, Ordering::Relaxed);
         let topic = format!(
             "{}/{}/rpc",
-            expand_product(&self.cfg.commands_prefix, &self.cfg.product_id),
+            self.cfg.commands_product_prefix()?,
             device_id
         );
         let body = json!({
@@ -103,7 +124,7 @@ impl MqttPlugin {
     pub async fn publish_attributes(&self, device_id: &str, attrs: Value) -> Result<()> {
         let topic = format!(
             "{}/{}/attributes/desired",
-            expand_product(&self.cfg.commands_prefix, &self.cfg.product_id),
+            self.cfg.commands_product_prefix()?,
             device_id
         );
         self.client
@@ -116,9 +137,86 @@ impl MqttPlugin {
     pub fn product_id(&self) -> &str {
         &self.cfg.product_id
     }
+
+    pub fn config(&self) -> &MqttConfig {
+        &self.cfg
+    }
 }
 
 pub type SharedMqtt = Arc<MqttPlugin>;
+
+#[derive(Debug, Deserialize)]
+struct RegisterResponse {
+    ok: bool,
+    id: String,
+    mqtt_user: String,
+    mqtt_pass: String,
+    mqtt_host: String,
+    mqtt_port: u16,
+    #[serde(default)]
+    rules_bus: String,
+}
+
+async fn try_register(cfg: &MqttConfig) -> Result<Option<RegisterResponse>> {
+    if cfg.platform_url.is_empty() {
+        return Ok(None);
+    }
+    let token = match std::env::var(&cfg.register_token_env) {
+        Ok(t) if !t.is_empty() => t,
+        _ => {
+            info!(
+                env = %cfg.register_token_env,
+                "no admin token — skip register, use yaml mqtt creds"
+            );
+            return Ok(None);
+        }
+    };
+
+    let url = format!(
+        "{}/api/v1/plugins/external",
+        cfg.platform_url.trim_end_matches('/')
+    );
+    let body = json!({
+        "id": cfg.plugin_id,
+        "name": "bar-core",
+        "description": "bar-tech voice bartender (MQTT external plugin)",
+    });
+    info!(%url, plugin = %cfg.plugin_id, "registering external plugin");
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(&url)
+        .bearer_auth(&token)
+        .json(&body)
+        .send()
+        .await
+        .context("register HTTP")?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(anyhow!("register failed {status}: {text}"));
+    }
+    let reg: RegisterResponse = serde_json::from_str(&text).context("register json")?;
+    if !reg.ok {
+        return Err(anyhow!("register ok=false: {text}"));
+    }
+    info!(id = %reg.id, user = %reg.mqtt_user, "external plugin registered");
+    Ok(Some(reg))
+}
+
+fn apply_registration(cfg: &mut MqttConfig, reg: RegisterResponse) -> Result<()> {
+    cfg.username = reg.mqtt_user;
+    cfg.password = reg.mqtt_pass;
+    if !reg.rules_bus.is_empty() {
+        cfg.rules_bus = reg.rules_bus;
+    }
+    cfg.account_slug = bar_config::account_slug_from_user(&cfg.username)?;
+    cfg.broker = format!("mqtt://{}:{}", reg.mqtt_host, reg.mqtt_port);
+    // Clear overrides so derived topics use new slug/rules_bus.
+    cfg.events_subscribe.clear();
+    cfg.commands_prefix.clear();
+    Ok(())
+}
 
 fn parse_broker(broker: &str) -> Result<(String, u16)> {
     let url = if broker.contains("://") {
@@ -134,32 +232,53 @@ fn parse_broker(broker: &str) -> Result<(String, u16)> {
     Ok((host, port))
 }
 
-fn expand_product(template: &str, product_id: &str) -> String {
-    template.replace("{product_id}", product_id)
-}
-
-/// Extract device_id from rules-bus event topics.
-/// Supports:
-/// - `platform/v1/events/{product}/{device}/event`
-/// - `platform/v1/events/def/{product}/{device}/event`
+/// Extract device_id from rules-bus event topics:
+/// `{rules_bus}/events/{account_slug}/{product}/{device}/{kind…}`
 pub fn device_id_from_topic(topic: &str) -> Option<String> {
     let parts: Vec<&str> = topic.split('/').collect();
-    if parts.len() < 6 {
-        return None;
-    }
-    // .../events/<maybe_account>/<product>/<device>/<kind>
     let events_idx = parts.iter().position(|p| *p == "events")?;
     let after = &parts[events_idx + 1..];
-    if after.len() < 3 {
-        return None;
-    }
-    // If first segment looks like account slug and next is product, device is index 2
-    // Heuristic matching py-ctrl-center: device at parts[5] for def path.
+    // account / product / device / kind…
     if after.len() >= 4 {
-        // account/product/device/kind
-        Some(after[2].to_string())
-    } else {
-        // product/device/kind
-        Some(after[1].to_string())
+        return Some(after[2].to_string());
+    }
+    // legacy product / device / kind
+    if after.len() >= 3 {
+        return Some(after[1].to_string());
+    }
+    None
+}
+
+/// Extract product_id from the same topic shape.
+pub fn product_id_from_topic(topic: &str) -> Option<String> {
+    let parts: Vec<&str> = topic.split('/').collect();
+    let events_idx = parts.iter().position(|p| *p == "events")?;
+    let after = &parts[events_idx + 1..];
+    if after.len() >= 4 {
+        return Some(after[1].to_string());
+    }
+    if after.len() >= 3 {
+        return Some(after[0].to_string());
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_device_with_account() {
+        let t = "platform/v1/events/main/Main/esp32-s3-ai/event";
+        assert_eq!(device_id_from_topic(t).as_deref(), Some("esp32-s3-ai"));
+        assert_eq!(product_id_from_topic(t).as_deref(), Some("Main"));
+    }
+
+    #[test]
+    fn slug_from_user() {
+        assert_eq!(
+            bar_config::account_slug_from_user("extplg_main_bar-core").unwrap(),
+            "main"
+        );
     }
 }

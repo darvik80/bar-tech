@@ -51,6 +51,15 @@ public:
     /// Получить частоту дискретизации (Гц).
     int sampleRate() const { return kSampleRate; }
 
+    /// Current DAC volume register (0..255). Seeded from Kconfig.
+    uint8_t dacVolume() const { return dacVolume_; }
+
+    /// Set absolute DAC volume (clamped 0..255). Returns false if codec not ready.
+    bool setDacVolume(uint8_t reg);
+
+    /// Adjust DAC volume by delta (clamped). Returns false if codec not ready.
+    bool adjustDacVolume(int delta);
+
 private:
     bool initDuplexI2s();
     bool initCodec();
@@ -59,6 +68,7 @@ private:
     void* rxHandle_ = nullptr;  ///< i2s_chan_handle_t для RX (микрофон)
     void* i2cBus_   = nullptr;  ///< i2c_master_bus_handle_t (шина кодека)
     void* i2cDev_   = nullptr;  ///< i2c_master_dev_handle_t (ES8311)
+    uint8_t dacVolume_ = 0;
 
     static constexpr int kSampleRate = 16000;
 };

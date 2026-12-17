@@ -2,17 +2,27 @@
 #include "embed/embed.hpp"
 #include "embed_core/wifi_service.hpp"
 #include "embed_core/metrics_service.hpp"
-#include "embed_core/mqtt_credentials.hpp"
-#include "embed_core/mqtt_service.hpp"
+#include "embed_mqtt/mqtt_credentials.hpp"
+#include "embed_mqtt/mqtt_service.hpp"
 #include "embed_core/nvs_store.hpp"
 #include "embed_core/device_settings.hpp"
 #include "embed_core/firmware_slot.hpp"
 #include "cogitor_iot/cogitor_iot.hpp"
+#include "cogitor_iot/mqtt_transport.hpp"
+#include "cogitor_iot/rpc_registry.hpp"
+#include <memory>
 #include "audio_bus/audio_bus_service.hpp"
 #include "voice_detection/voice_detection_service.hpp"
 #include "display/display_service.hpp"
 #include "session_manager_service.hpp"
 #include "monitor_service.hpp"
+#include "wav_play.hpp"
+#if defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
+#include "volume_buttons.hpp"
+#endif
+#if defined(CONFIG_BAR_FACE_BOARD_GC9A01)
+#include "pwm_speaker.hpp"
+#endif
 
 #include "esp_tls.h"
 #include "esp_log.h"
@@ -38,6 +48,42 @@ constexpr char kAppModel[]   = "ESP32-S3";
 constexpr char kAppName[]    = "BarFace";
 constexpr char kAppVendor[]  = "bar-tech";
 constexpr char kAppProtocol[] = "iot/v1";
+
+#if defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
+constexpr int kVolStep = 8;
+
+void onVolUp(cogitor::iot::IotService& iot, std::string_view id,
+             const cogitor::iot::RpcParams&, void*)
+{
+    auto* bus = embed::ServiceRegistry::instance()
+                    .getService<embed::audio::AudioBusService>();
+    if (!bus || !bus->adjustDacVolume(kVolStep)) {
+        iot.respondRpc(id, 503, "audio not ready");
+        return;
+    }
+    showVolumeUi(bus->dacVolume());
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "{\"volume\":%u}",
+                  static_cast<unsigned>(bus->dacVolume()));
+    iot.respondRpc(id, 0, "ok", buf);
+}
+
+void onVolDown(cogitor::iot::IotService& iot, std::string_view id,
+               const cogitor::iot::RpcParams&, void*)
+{
+    auto* bus = embed::ServiceRegistry::instance()
+                    .getService<embed::audio::AudioBusService>();
+    if (!bus || !bus->adjustDacVolume(-kVolStep)) {
+        iot.respondRpc(id, 503, "audio not ready");
+        return;
+    }
+    showVolumeUi(bus->dacVolume());
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "{\"volume\":%u}",
+                  static_cast<unsigned>(bus->dacVolume()));
+    iot.respondRpc(id, 0, "ok", buf);
+}
+#endif
 
 } // namespace
 
@@ -122,26 +168,41 @@ extern "C" void app_main() {
                      ? "short"
                      : "full");
         registry.createService<embed::MqttService>(*credentials);
-        registry.createService<cogitor::iot::IotService>(*credentials);
-        //registry.createService<cogitor::iot::MetricsTelemetryBridge>();
+        auto* iot = registry.createService<cogitor::iot::IotService>(
+            *credentials, std::make_unique<cogitor::iot::MqttTransport>(*credentials));
+        cogitor::iot::registerDeviceRpc(*iot);
+#if defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
+        iot->rpc().add("vol+", onVolUp, nullptr, "Speaker volume up");
+        iot->rpc().add("vol-", onVolDown, nullptr, "Speaker volume down");
+#endif
+        registry.createService<cogitor::iot::MetricsTelemetryBridge>();
         //registry.createService<cogitor::iot::OtaService>();
-        //registry.createService<cogitor::iot::DeviceInfo>();
+        registry.createService<cogitor::iot::DeviceInfo>();
     } else if (!portal) {
         ESP_LOGW(TAG,
                  "Cogitor creds missing — config HTTP on STA; "
                  "or hold BOOT to open SoftAP portal");
     }
 
-    // AudioBus — duplex I2S for ES8311 codec (shared by speaker + mic)
-    registry.createService<embed::audio::AudioBusService>();
-    // Voice detection — mic AFE + VAD + custom wake word (DS-CNN)
-    registry.createService<embed::audio::VoiceDetectionService>();
-    // Display — ST7789 SPI LCD with "Hello World" greeting
+    // Display — GC9A01 or ST7789 via board Kconfig / sdkconfig.defaults.*
     registry.createService<embed::display::DisplayService>();
-    // Monitor — logs WiFi, MQTT, metrics, voice events
+#if defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
+    // ES8311 duplex — speaker + mic
+    registry.createService<embed::audio::AudioBusService>();
+#endif
+    // Monitor — logs WiFi, MQTT, metrics
     registry.createService<MonitorService>();
-    // Session manager — orchestrates voice conversation flow
+
+#if defined(CONFIG_BAR_FACE_ENABLE_VOICE) && CONFIG_BAR_FACE_ENABLE_VOICE
+    registry.createService<embed::audio::VoiceDetectionService>();
     registry.createService<embed::audio::SessionManagerService>();
+#else
+#if defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
+    ESP_LOGW(TAG, "voice off — slideshow + ES8311 meow (ai board)");
+#else
+    ESP_LOGW(TAG, "voice off — slideshow + PWM meow (GC9A01 board)");
+#endif
+#endif
 
     ESP_LOGI(TAG, "services=%zu free_heap=%lu portal=%d",
              registry.count(),
@@ -149,6 +210,48 @@ extern "C" void app_main() {
              portal ? 1 : 0);
 
     registry.startAll();
+
+#if defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
+    startVolumeButtons();
+#endif
+
+#if defined(CONFIG_BAR_FACE_ENABLE_VOICE) && CONFIG_BAR_FACE_ENABLE_VOICE
+    // SessionManager drives face assets from voice state.
+#else
+    // Phase1: cycle face assets; profile speak WAV on speaking.
+#if defined(CONFIG_BAR_FACE_PROFILE_CAT)
+    static constexpr const char* kFacePrefix = "cat";
+#else
+    static constexpr const char* kFacePrefix = "barmen";
+#endif
+    static constexpr const char* kFaceStates[] = {
+        "idle", "listen", "thinking", "speaking",
+    };
+    static constexpr size_t kFaceStateCount =
+        sizeof(kFaceStates) / sizeof(kFaceStates[0]);
+    char faceName[32];
+    size_t faceIdx = 0;
+    auto makeFaceName = [&](size_t i) -> const char* {
+        std::snprintf(faceName, sizeof(faceName), "%s-%s",
+                      kFacePrefix, kFaceStates[i]);
+        return faceName;
+    };
+
+#if defined(CONFIG_BAR_FACE_BOARD_GC9A01)
+    static PwmSpeaker pwmSpk;
+    if (!pwmSpk.init(13)) {
+        ESP_LOGW(TAG, "PWM speaker init failed — speak disabled");
+    }
+#endif
+
+    ESP_LOGI(TAG, "profile=%s", kFacePrefix);
+    if (auto* disp = registry.getService<embed::display::DisplayService>()) {
+        if (!disp->showAsset(makeFaceName(faceIdx))) {
+            disp->fillColour(0x0000);
+            disp->drawText(40, 110, "bar-face", 0xFFFF);
+        }
+    }
+#endif
 
     if (portal) {
         ESP_LOGW(TAG, "CONFIG PORTAL AP=%s → http://192.168.4.1/", wifi->apSsid());
@@ -161,6 +264,48 @@ extern "C" void app_main() {
     }
 
     while (true) {
+#if defined(CONFIG_BAR_FACE_ENABLE_VOICE) && CONFIG_BAR_FACE_ENABLE_VOICE
         vTaskDelay(pdMS_TO_TICKS(10'000));
+#else
+        TickType_t holdUntil = xTaskGetTickCount() + pdMS_TO_TICKS(5'000);
+        while (xTaskGetTickCount() < holdUntil) {
+#if defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
+            if (volumeUiBlocking()) {
+                holdUntil = xTaskGetTickCount() + pdMS_TO_TICKS(5'000);
+                vTaskDelay(pdMS_TO_TICKS(40));
+                continue;
+            }
+            if (volumeUiTakeRestore()) {
+                if (auto* disp =
+                        registry.getService<embed::display::DisplayService>()) {
+                    disp->showAsset(makeFaceName(faceIdx));
+                }
+            }
+#endif
+            vTaskDelay(pdMS_TO_TICKS(40));
+        }
+        faceIdx = (faceIdx + 1) % kFaceStateCount;
+        const char* face = makeFaceName(faceIdx);
+        if (auto* disp = registry.getService<embed::display::DisplayService>()) {
+            if (!disp->showAsset(face)) {
+                ESP_LOGW(TAG, "showAsset failed: %s", face);
+            } else {
+                ESP_LOGI(TAG, "face → %s", face);
+            }
+        }
+        if (std::strcmp(kFaceStates[faceIdx], "speaking") == 0) {
+#if defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
+            if (auto* bus = registry.getService<embed::audio::AudioBusService>()) {
+                if (!playProfileSpeakOnBus(bus)) {
+                    ESP_LOGW(TAG, "speak play failed");
+                }
+            }
+#elif defined(CONFIG_BAR_FACE_BOARD_GC9A01)
+            if (pwmSpk.isReady() && !pwmSpk.playProfileSpeak()) {
+                ESP_LOGW(TAG, "PWM speak failed");
+            }
+#endif
+        }
+#endif
     }
 }

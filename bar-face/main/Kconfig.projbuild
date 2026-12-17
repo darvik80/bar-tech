@@ -1,45 +1,50 @@
-menu "Session Manager"
+menu "Bar-face app"
 
-    config EMBED_SESSION_WAIT_TIMEOUT
-        int "Seconds to wait for session.control start"
-        default 5
+    choice BAR_FACE_BOARD
+        prompt "Hardware board"
+        default BAR_FACE_BOARD_AI_ASSISTANT
         help
-            Timeout for WAIT_SESSION state. If the server does not send
-            cogitor.session.control (start) within this time, return to IDLE.
+            Selects display + audio path. Pin tables live in HARDWARE.md and
+            sdkconfig.defaults.ai / sdkconfig.defaults.gc9a01.
 
-    config EMBED_FOLLOWUP_TIMEOUT
-        int "Seconds of silence before returning to IDLE"
-        default 30
-        help
-            Timeout for FOLLOWUP state. After the response finishes, wait
-            this long for follow-up speech before going idle.
+        config BAR_FACE_BOARD_AI_ASSISTANT
+            bool "embed-ai-assistant (ST7789 + ES8311)"
+            help
+                16 MB board: ST7789 SPI LCD + ES8311 mic/speaker.
+                Speak WAV plays through AudioBus / I2S.
 
-    config EMBED_PLAYBACK_TIMEOUT
-        int "Seconds to wait for first response audio"
-        default 300
-        help
-            Maximum time to wait for the first audio frame from the server
-            after transitioning to PLAYBACK state.
+        config BAR_FACE_BOARD_GC9A01
+            bool "YD-ESP32-S3 + GC9A01 round (PWM speaker)"
+            help
+                8 MB bench: GC9A01 1.28\" round LCD. Speak via LEDC PWM on GPIO13
+                (series resistor). No ES8311 AudioBus.
+    endchoice
 
-    config EMBED_PLAYBACK_GAP_TIMEOUT
-        int "Seconds of audio gap before FOLLOWUP"
-        default 5
+    choice BAR_FACE_PROFILE
+        prompt "Face / voice profile"
+        default BAR_FACE_PROFILE_BARMEN
         help
-            If no audio frame arrives for this many seconds during PLAYBACK,
-            transition to FOLLOWUP.
+            Assets in assets/: <profile>-idle/listen/thinking/speaking.png
+            and <profile>-speak.wav.
 
-    config EMBED_MAX_RECORDING_DURATION
-        int "Maximum recording duration in seconds"
-        default 30
-        help
-            Force end-of-speech after this many seconds of recording,
-            even if the user is still speaking.
+        config BAR_FACE_PROFILE_BARMEN
+            bool "Barmen (human) — goblin greeting on speak"
+            help
+                Photoreal bartender faces + barmen-speak.wav
+                («Я вас категорически приветствую»).
 
-    config EMBED_PLAYBACK_TASK_STACK
-        int "Speaker playback task stack size (bytes)"
-        default 16384
+        config BAR_FACE_PROFILE_CAT
+            bool "Cat (NY clay kitten) — meow on speak"
+            help
+                Clay-cat faces + cat-speak.wav (meow).
+    endchoice
+
+    config BAR_FACE_ENABLE_VOICE
+        bool "Enable voice / wake-word / session (needs 16 MB flash + models)"
+        default n
+        depends on BAR_FACE_BOARD_AI_ASSISTANT
         help
-            Stack size for the speaker playback FreeRTOS task that reads
-            from the ring buffer and writes to AudioBusService.
+            Pulls esp-sr models (~7 MB). Only for the ai-assistant 16 MB layout.
+            GC9A01 bench must leave this off.
 
 endmenu

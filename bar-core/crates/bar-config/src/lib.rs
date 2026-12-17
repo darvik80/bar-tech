@@ -22,17 +22,110 @@ pub struct HttpConfig {
     pub port: u16,
 }
 
+/// MQTT credentials for an **iot-platform-go external plugin**.
+///
+/// Register once via Settings → External Plugins or
+/// `POST /api/v1/plugins/external`, then put `mqtt_user` / `mqtt_pass` here.
+/// Username form: `extplg_{account_slug}_{plugin_id}`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct MqttConfig {
+    /// `mqtt://host:1883` or `mqtts://…` (TLS if needed later).
     pub broker: String,
+    /// Plugin id as registered on the platform (slug).
     pub plugin_id: String,
+    /// Device product to serve (e.g. `Main`). Empty = all products in account.
+    #[serde(default)]
     pub product_id: String,
+    /// `extplg_{account_slug}_{plugin_id}` from registration response.
     pub username: String,
     pub password: String,
-    /// e.g. `platform/v1/events/def/{product_id}/#`
+    /// Rules bus prefix from registration (`rules_bus`), default `platform/v1`.
+    #[serde(default = "default_rules_bus")]
+    pub rules_bus: String,
+    /// Optional override; otherwise parsed from `username`.
+    #[serde(default)]
+    pub account_slug: String,
+    /// Optional full subscribe override. Else `{rules_bus}/events/{slug}/#`.
+    #[serde(default)]
     pub events_subscribe: String,
-    /// e.g. `platform/v1/commands/{product_id}`
+    /// Optional commands prefix override.
+    /// Else `{rules_bus}/commands/{slug}/{product_id}`.
+    #[serde(default)]
     pub commands_prefix: String,
+    /// Platform base URL for optional auto-register, e.g. `https://iot.cogitor.dev`.
+    #[serde(default)]
+    pub platform_url: String,
+    /// Env var with admin JWT for `POST /api/v1/plugins/external` (optional).
+    #[serde(default = "default_register_token_env")]
+    pub register_token_env: String,
+}
+
+fn default_rules_bus() -> String {
+    "platform/v1".into()
+}
+
+fn default_register_token_env() -> String {
+    "IOT_ADMIN_TOKEN".into()
+}
+
+impl MqttConfig {
+    /// Account slug from config or `extplg_{slug}_{plugin_id}` username.
+    pub fn account_slug_resolved(&self) -> Result<String> {
+        if !self.account_slug.is_empty() {
+            return Ok(self.account_slug.clone());
+        }
+        account_slug_from_user(&self.username)
+    }
+
+    pub fn events_topic(&self) -> Result<String> {
+        if !self.events_subscribe.is_empty() {
+            return Ok(self.expand(&self.events_subscribe)?);
+        }
+        let slug = self.account_slug_resolved()?;
+        if self.product_id.is_empty() {
+            Ok(format!("{}/events/{}/#", self.rules_bus, slug))
+        } else {
+            Ok(format!(
+                "{}/events/{}/{}/#",
+                self.rules_bus, slug, self.product_id
+            ))
+        }
+    }
+
+    /// Prefix before `/{device_id}/rpc` (no trailing slash).
+    pub fn commands_product_prefix(&self) -> Result<String> {
+        if !self.commands_prefix.is_empty() {
+            return Ok(self.expand(&self.commands_prefix)?);
+        }
+        let slug = self.account_slug_resolved()?;
+        let product = if self.product_id.is_empty() {
+            "{product_id}"
+        } else {
+            self.product_id.as_str()
+        };
+        Ok(format!("{}/commands/{}/{}", self.rules_bus, slug, product))
+    }
+
+    fn expand(&self, template: &str) -> Result<String> {
+        let slug = self.account_slug_resolved().unwrap_or_default();
+        Ok(template
+            .replace("{product_id}", &self.product_id)
+            .replace("{account_slug}", &slug)
+            .replace("{rules_bus}", &self.rules_bus)
+            .replace("{plugin_id}", &self.plugin_id))
+    }
+}
+
+/// Parse `extplg_{account_slug}_{plugin_id}` → account_slug.
+pub fn account_slug_from_user(mqtt_user: &str) -> Result<String> {
+    let rest = mqtt_user
+        .strip_prefix("extplg_")
+        .with_context(|| format!("mqtt user must start with extplg_: {mqtt_user}"))?;
+    let (slug, _) = rest
+        .split_once('_')
+        .filter(|(s, rest)| !s.is_empty() && !rest.is_empty())
+        .with_context(|| format!("mqtt user must be extplg_{{slug}}_{{plugin}}: {mqtt_user}"))?;
+    Ok(slug.to_string())
 }
 
 #[derive(Debug, Clone, Deserialize)]

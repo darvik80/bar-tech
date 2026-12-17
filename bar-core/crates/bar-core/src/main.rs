@@ -6,7 +6,9 @@ use bar_config::AppConfig;
 use bar_dialog::{DialogEngine, PourExecutor};
 use bar_llm::LlmClient;
 use bar_media::{SpeechComplete, UdpServer};
-use bar_mqtt::{device_id_from_topic, MqttEvent, MqttPlugin, SharedMqtt};
+use bar_mqtt::{
+    device_id_from_topic, product_id_from_topic, MqttEvent, MqttPlugin, SharedMqtt,
+};
 use bar_rag::RagIndex;
 use bar_storage::Database;
 use bar_voice::{build_stt, build_tts, SttEngine, TtsEngine};
@@ -112,6 +114,15 @@ async fn main() -> Result<()> {
 async fn handle_mqtt(mqtt: &SharedMqtt, udp: &Arc<UdpServer>, ev: MqttEvent) -> Result<()> {
     let topic = ev.topic;
     let payload = ev.payload;
+
+    let want_product = mqtt.product_id();
+    if !want_product.is_empty() {
+        if let Some(p) = product_id_from_topic(&topic) {
+            if p != want_product {
+                return Ok(());
+            }
+        }
+    }
 
     if topic.ends_with("/status") {
         if let Some(device_id) = device_id_from_topic(&topic) {

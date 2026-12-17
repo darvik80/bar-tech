@@ -402,7 +402,12 @@ void SessionManagerService::onAttributeUpdate(
     const cogitor::iot::AttributeUpdate& msg, void* ctx)
 {
     auto* self = static_cast<SessionManagerService*>(ctx);
-    if (self) self->handleAttrUpdate(msg.payload.c_str());
+    if (self) {
+        const auto view = msg.payload.view();
+        self->handleAttrUpdate(std::string(view).c_str());
+        // AttributeUpdate payload is owned by signal consumer.
+        const_cast<embed::payload_ref&>(msg.payload).free();
+    }
 }
 
 // ── RPC handler ────────────────────────────────────────────────────────
