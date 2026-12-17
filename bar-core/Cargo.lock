@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "bar-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "bar-config"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "bar-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "bar-dialog"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -175,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "bar-llm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bar-config",
@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "bar-media"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bar-config",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "bar-mqtt"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bar-config",
@@ -217,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "bar-rag"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bar-config",
@@ -229,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "bar-storage"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bar-config",
@@ -243,7 +243,7 @@ dependencies = [
 
 [[package]]
 name = "bar-voice"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
