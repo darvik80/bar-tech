@@ -1,6 +1,6 @@
 # bar-tech
 
-Lives under **embed-dev** (`embed-dev/bar-tech/`). ESP32-S3 face/voice (`bar-face`) + Rust business core (`bar-core`). Device cloud path: Cogitor **iot-platform** MQTT (see `docs/`). Firmware uses sibling `../embed-framework` (`embed_display` ≥ **v1.4.0**).
+Lives under **embed-dev** (`embed-dev/bar-tech/`). ESP32-S3 face/voice (`bar-face`) + Rust business core (`bar-core`). Device cloud path: Cogitor **iot-platform** MQTT (see `docs/`). Firmware uses sibling `../embed-framework` (`embed_display` ≥ **v1.4.1**).
 
 Hardware bring-up (YD-ESP32-S3 + GC9A01): [`bar-face/HARDWARE.md`](bar-face/HARDWARE.md).
 
