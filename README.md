@@ -1,6 +1,6 @@
 # bar-tech
 
-Lives under **embed-dev** (`embed-dev/bar-tech/`). ESP32-S3 face/voice (`bar-face`) + Rust business core (`bar-core`). Device cloud path: Cogitor **iot-platform** MQTT (see `docs/`). Firmware uses sibling `../embed-framework` (`embed_display` ≥ **v1.4.1**).
+Lives under **embed-dev** (`embed-dev/bar-tech/`). ESP32-S3 face/voice (`bar-face`) + Rust business core (`bar-core`). Device cloud path: Cogitor **iot-platform** MQTT (see `docs/`). Firmware uses sibling `../embed-framework` (`embed_display` ≥ **v1.4.2**).
 
 **Version:** see root `VERSION` (monorepo tag `vX.Y.Z` — one release for face+core).
 
@@ -45,7 +45,7 @@ copy config.example.yaml config.yaml
 # Edit mqtt.*, audio.advertise_ip, llm/stt/tts keys
 $env:OPUS_BUNDLED = "1"   # CMake builds vendored libopus
 $env:OPENAI_API_KEY = "sk-..."
-cargo run -p bar-core
+cargo run
 ```
 
 ### 3. Docker (optional)

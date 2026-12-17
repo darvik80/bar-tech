@@ -288,35 +288,73 @@ void VoiceDetectionService::start() {
         return;
     }
 
-    // ── MultiNet (command-word recognizer) ──
-    char* mnName = esp_srmodel_filter(models, ESP_MN_PREFIX, ESP_MN_ENGLISH);
-    if (mnName) {
-        auto* mnIface = esp_mn_handle_from_name(mnName);
-        if (mnIface) {
-            mnHandle_    = mnIface;
-            mnModelData_ = mnIface->create(mnName, 3000);
-            if (mnModelData_) {
-                float threshold = CONFIG_EMBED_VOICE_DETECTION_MN_THRESHOLD / 100.0f;
-                mnIface->set_det_threshold(static_cast<model_iface_data_t*>(mnModelData_), threshold);
-                mnChunkSize_ = mnIface->get_samp_chunksize(static_cast<model_iface_data_t*>(mnModelData_));
+    afe_config_free(afeConfig);
 
-                // Register command words from Kconfig
-                esp_mn_commands_clear();
-                esp_mn_commands_add(1, CONFIG_EMBED_VOICE_DETECTION_MN_COMMAND);
-                esp_mn_commands_update();
-                mnIface->print_active_speech_commands(static_cast<model_iface_data_t*>(mnModelData_));
-
-                hasMultiNet_ = true;
-                mnBuffer_.reserve(mnChunkSize_ * 2);
-                ESP_LOGI(TAG, "MultiNet model: %s chunk=%d", mnName, mnChunkSize_);
+#if defined(CONFIG_EMBED_VOICE_DETECTION_ENABLE_MN) && CONFIG_EMBED_VOICE_DETECTION_ENABLE_MN
+    // FST build in esp_mn_commands_update() overflows main-task stack
+    // (StoreProhibited in RTC). Run once on a fat dedicated stack.
+    struct MnInitArg {
+        VoiceDetectionService* self;
+        srmodel_list_t*        models;
+        SemaphoreHandle_t      done;
+    } mnArg{this, models, xSemaphoreCreateBinary()};
+    if (!mnArg.done) {
+        ESP_LOGE(TAG, "MultiNet init semaphore failed");
+    } else {
+        auto mnInitTask = [](void* p) {
+            auto* a = static_cast<MnInitArg*>(p);
+            auto* self = a->self;
+            char* mnName = esp_srmodel_filter(a->models, ESP_MN_PREFIX, ESP_MN_ENGLISH);
+            if (mnName) {
+                auto* mnIface = esp_mn_handle_from_name(mnName);
+                if (mnIface) {
+                    self->mnHandle_    = mnIface;
+                    self->mnModelData_ = mnIface->create(mnName, 3000);
+                    if (self->mnModelData_) {
+                        float threshold =
+                            CONFIG_EMBED_VOICE_DETECTION_MN_THRESHOLD / 100.0f;
+                        mnIface->set_det_threshold(
+                            static_cast<model_iface_data_t*>(self->mnModelData_),
+                            threshold);
+                        self->mnChunkSize_ = mnIface->get_samp_chunksize(
+                            static_cast<model_iface_data_t*>(self->mnModelData_));
+                        esp_mn_commands_clear();
+                        esp_mn_commands_add(
+                            1, CONFIG_EMBED_VOICE_DETECTION_MN_COMMAND);
+                        esp_mn_commands_update();
+                        mnIface->print_active_speech_commands(
+                            static_cast<model_iface_data_t*>(self->mnModelData_));
+                        self->hasMultiNet_ = true;
+                        self->mnBuffer_.reserve(
+                            static_cast<size_t>(self->mnChunkSize_) * 2);
+                        ESP_LOGI(TAG, "MultiNet model: %s chunk=%d cmd=%s",
+                                 mnName, self->mnChunkSize_,
+                                 CONFIG_EMBED_VOICE_DETECTION_MN_COMMAND);
+                    }
+                }
             }
+            if (!self->hasMultiNet_) {
+                ESP_LOGW(TAG,
+                         "MultiNet not available — command-word detection disabled");
+            }
+            xSemaphoreGive(a->done);
+            vTaskDelete(nullptr);
+        };
+        TaskHandle_t mnTask = nullptr;
+        if (xTaskCreate(mnInitTask, "vd_mn_init", 32768, &mnArg, 5, &mnTask) !=
+            pdPASS) {
+            ESP_LOGE(TAG, "MultiNet init task create failed");
+            vSemaphoreDelete(mnArg.done);
+        } else if (xSemaphoreTake(mnArg.done, pdMS_TO_TICKS(15000)) != pdTRUE) {
+            ESP_LOGE(TAG, "MultiNet init timed out");
+            vSemaphoreDelete(mnArg.done);
+        } else {
+            vSemaphoreDelete(mnArg.done);
         }
     }
-    if (!hasMultiNet_) {
-        ESP_LOGW(TAG, "MultiNet not available — command-word detection disabled");
-    }
-
-    afe_config_free(afeConfig);
+#else
+    ESP_LOGI(TAG, "MultiNet off — SessionManager uses VAD to start");
+#endif
 
     ESP_LOGI(TAG, "started — WakeNet=%s MultiNet=%s feed_chunk=%d ch=%d",
              hasWakeNet_ ? "ON" : "OFF",

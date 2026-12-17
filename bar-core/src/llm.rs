@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use bar_config::LlmConfig;
+use crate::config::LlmConfig;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -19,7 +19,7 @@ pub struct LlmClient {
 
 impl LlmClient {
     pub fn new(cfg: &LlmConfig, embed_model: &str) -> Result<Self> {
-        let api_key = bar_config::AppConfig::resolve_api_key(&cfg.api_key_env);
+        let api_key = crate::config::AppConfig::resolve_api_key(&cfg.api_key_env);
         let http = Client::builder()
             .timeout(Duration::from_secs(cfg.timeout_sec))
             .build()?;

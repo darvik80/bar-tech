@@ -22,9 +22,17 @@ menu "Embed — Voice Detection"
         help
             GPIO for the status LED (-1 = none). GPIO 46 — LED.
 
+    config EMBED_VOICE_DETECTION_ENABLE_MN
+        bool "Enable MultiNet command-word recognizer"
+        default n
+        help
+            Builds an FST from MN_COMMAND at boot (stack-heavy; can panic
+            on main task). Phase1 needs only WakeNet — leave off.
+
     config EMBED_VOICE_DETECTION_MN_COMMAND
         string "MultiNet command word"
         default "HEY VITALYA"
+        depends on EMBED_VOICE_DETECTION_ENABLE_MN
         help
             Command phrase recognized by ESP-SR MultiNet.
             Use uppercase English letters/spaces.
@@ -34,6 +42,7 @@ menu "Embed — Voice Detection"
         int "MultiNet detection threshold (0-99)"
         default 20
         range 0 99
+        depends on EMBED_VOICE_DETECTION_ENABLE_MN
         help
             Detection probability threshold (percentage).
             Lower = more sensitive, higher = fewer false triggers.

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use bar_config::DbConfig;
+use crate::config::DbConfig;
 use chrono::Utc;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};

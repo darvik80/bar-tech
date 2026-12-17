@@ -1,8 +1,8 @@
 use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use bar_rag::RagIndex;
-use bar_storage::{Database, Device};
+use crate::rag::RagIndex;
+use crate::storage::{Database, Device};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::Arc;

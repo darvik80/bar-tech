@@ -41,10 +41,10 @@ menu "Bar-face app"
 
     config BAR_FACE_ENABLE_VOICE
         bool "Enable voice / wake-word / session (needs 16 MB flash + models)"
-        default n
+        default y
         depends on BAR_FACE_BOARD_AI_ASSISTANT
         help
             Pulls esp-sr models (~7 MB). Only for the ai-assistant 16 MB layout.
-            GC9A01 bench must leave this off.
+            GC9A01 bench must leave this off. Default on for ai board (phase1 UDP record).
 
 endmenu

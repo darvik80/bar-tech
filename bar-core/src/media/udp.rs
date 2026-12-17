@@ -1,6 +1,6 @@
-use crate::session::{AudioSession, SessionState};
+use super::session::{AudioSession, SessionState};
+use crate::config::AudioConfig;
 use anyhow::{anyhow, Result};
-use bar_config::AudioConfig;
 use rand::Rng;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -227,31 +227,28 @@ async fn handle_packet(
     }
 
     if session.speech_ended && !session.callback_called {
-        if session.pcm_buffer.len() < MIN_AUDIO_BYTES {
-            warn!(
-                session = %session.session_id,
-                bytes = session.pcm_buffer.len(),
-                "speech too short, skip"
-            );
-            session.callback_called = true;
-            session.speech_ended = false;
-            session.speech_started = false;
-            session.callback_called = false;
-            session.pcm_buffer.clear();
-            return Ok(());
-        }
         session.callback_called = true;
-        let evt = SpeechComplete {
-            udp_session_id,
-            session_id: session.session_id.clone(),
-            device_id: session.device_id.clone(),
-            pcm: std::mem::take(&mut session.pcm_buffer),
-        };
+        let pcm = std::mem::take(&mut session.pcm_buffer);
+        let session_id = session.session_id.clone();
+        let device_id = session.device_id.clone();
         session.speech_ended = false;
         session.callback_called = false;
         session.speech_started = false;
         session.created_at = std::time::Instant::now();
         drop(guard);
+        if pcm.len() < MIN_AUDIO_BYTES {
+            warn!(
+                session = %session_id,
+                bytes = pcm.len(),
+                "speech short — still emit SpeechComplete for record/close"
+            );
+        }
+        let evt = SpeechComplete {
+            udp_session_id,
+            session_id,
+            device_id,
+            pcm,
+        };
         let _ = tx.send(evt).await;
     }
     Ok(())

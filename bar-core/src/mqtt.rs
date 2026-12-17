@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use bar_config::MqttConfig;
+use crate::config::MqttConfig;
 use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, QoS};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -210,7 +210,7 @@ fn apply_registration(cfg: &mut MqttConfig, reg: RegisterResponse) -> Result<()>
     if !reg.rules_bus.is_empty() {
         cfg.rules_bus = reg.rules_bus;
     }
-    cfg.account_slug = bar_config::account_slug_from_user(&cfg.username)?;
+    cfg.account_slug = crate::config::account_slug_from_user(&cfg.username)?;
     cfg.broker = format!("mqtt://{}:{}", reg.mqtt_host, reg.mqtt_port);
     // Clear overrides so derived topics use new slug/rules_bus.
     cfg.events_subscribe.clear();
@@ -277,7 +277,7 @@ mod tests {
     #[test]
     fn slug_from_user() {
         assert_eq!(
-            bar_config::account_slug_from_user("extplg_main_bar-core").unwrap(),
+            crate::config::account_slug_from_user("extplg_main_bar-core").unwrap(),
             "main"
         );
     }

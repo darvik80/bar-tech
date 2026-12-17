@@ -9,11 +9,46 @@ pub struct AppConfig {
     pub http: HttpConfig,
     pub mqtt: MqttConfig,
     pub audio: AudioConfig,
+    /// Phase-1 voice pipeline controls (default: record-only).
+    #[serde(default)]
+    pub voice: VoicePipelineConfig,
     pub stt: SttConfig,
     pub tts: TtsConfig,
     pub llm: LlmConfig,
     pub rag: RagConfig,
     pub db: DbConfig,
+}
+
+/// Voice pipeline stage.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum VoicePhase {
+    /// Decode Opus → write WAV, no STT/LLM/TTS.
+    #[default]
+    Record,
+    /// Full STT → dialog → TTS path.
+    Full,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct VoicePipelineConfig {
+    #[serde(default)]
+    pub phase: VoicePhase,
+    #[serde(default = "default_recordings_dir")]
+    pub recordings_dir: String,
+}
+
+impl Default for VoicePipelineConfig {
+    fn default() -> Self {
+        Self {
+            phase: VoicePhase::Record,
+            recordings_dir: default_recordings_dir(),
+        }
+    }
+}
+
+fn default_recordings_dir() -> String {
+    "data/recordings".into()
 }
 
 #[derive(Debug, Clone, Deserialize)]

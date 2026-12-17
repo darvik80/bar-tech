@@ -1,25 +1,28 @@
 # Smoke checklist
 
-## Prerequisites
+## Phase 1 (record)
 
-- [ ] iot-platform MQTT broker running
-- [ ] External plugin `bar-core` registered; creds in `bar-core/config.yaml`
-- [ ] `bar-face` flashed and online
-- [ ] `bar-core` running (`cargo run -p bar-core`)
-- [ ] STT/TTS backends reachable for selected mode
+- [x] iot-platform MQTT broker running; plugin `bar-core` online
+- [x] `bar-core` `voice.phase: record` — logs `voice pipeline phase=Record`
+- [x] `GET http://127.0.0.1:8091/health` → `{"ok":true,"service":"bar-core"}`
+- [x] Firmware build with `CONFIG_BAR_FACE_ENABLE_VOICE=y` (`bar-face.bin` ready)
+- [ ] Flash device (USB COM must be present), boot hear `*-speak` **once**
+- [ ] Wake word → face listen; bar-core logs `wake_word` + `session.control start`
+- [ ] Speak → `END_OF_SPEECH` → file `data/recordings/{device}_{session}_{ts}.wav`
+- [ ] Face returns to idle (`ui_state=idle`); **no** slideshow speak loop
 
-## Flow
+```powershell
+cd D:\Projects\cpp\embed-dev\bar-tech\bar-core
+$env:OPUS_BUNDLED = "1"
+cargo run -- config.yaml
 
-1. [ ] Wake word → device face `barmen-listen`
-2. [ ] bar-core logs `wake_word` and `session.control start`
-3. [ ] Speak a short phrase → face `thinking`
-4. [ ] Spoken reply → face `barmen-speaking` / `speaking` attrs
-5. [ ] Ask «налей триста лагера» → tool `pour` → device RPC stub `status: stub`
-6. [ ] `GET http://localhost:8091/health` → `{"ok":true}`
-7. [ ] `POST http://localhost:8091/v1/rag/reload` after editing knowledge md
+cd D:\Projects\cpp\embed-dev\bar-tech\bar-face
+idf.py -p COMxx flash monitor
+```
 
-## Mode switch
+## Full pipeline (later)
 
-- [ ] `stt.mode: cloud` + `OPENAI_API_KEY` → transcriptions via `/audio/transcriptions`
-- [ ] `tts.mode: cloud` → speech via `/audio/speech`
-- [ ] Switch back to `local` without code changes
+- [ ] `voice.phase: full` + STT/TTS backends
+- [ ] Spoken reply → face speaking
+- [ ] Ask «налей триста лагера» → tool `pour` → device RPC stub
+- [ ] `POST /v1/rag/reload` after editing knowledge md

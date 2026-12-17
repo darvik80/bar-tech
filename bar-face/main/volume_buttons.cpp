@@ -52,17 +52,6 @@ constexpr uint8_t kDigit5x7[10][7] = {
     {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C}, // 9
 };
 
-// Magenta chroma — skipped on blit so face shows through.
-constexpr uint16_t kClear = 0xF81F;
-
-// Bayer 4×4 thresholds 0..15 — coverage ≈ level/16 (level 5 ≈ weak glass).
-constexpr uint8_t kBayer4[4][4] = {
-    { 0,  8,  2, 10},
-    {12,  4, 14,  6},
-    { 3, 11,  1,  9},
-    {15,  7, 13,  5},
-};
-
 void putPx(uint16_t* buf, int stride, int x, int y, int w, int h, uint16_t c) {
     if (x < 0 || y < 0 || x >= w || y >= h) {
         return;
@@ -98,6 +87,27 @@ bool roundInside(int x, int y, int rw, int rh, int rad) {
     return true;
 }
 
+/// Blend `over` onto `under` with opacity a (0..255).
+uint16_t blend565(uint16_t under, uint16_t over, int a) {
+    if (a <= 0) {
+        return under;
+    }
+    if (a >= 255) {
+        return over;
+    }
+    const int ur = (under >> 11) & 0x1F;
+    const int ug = (under >> 5) & 0x3F;
+    const int ub = under & 0x1F;
+    const int or_ = (over >> 11) & 0x1F;
+    const int og = (over >> 5) & 0x3F;
+    const int ob = over & 0x1F;
+    const int ia = 255 - a;
+    const int r = (or_ * a + ur * ia) / 255;
+    const int g = (og * a + ug * ia) / 255;
+    const int b = (ob * a + ub * ia) / 255;
+    return static_cast<uint16_t>((r << 11) | (g << 5) | b);
+}
+
 void fillRect(uint16_t* buf, int stride, int w, int h,
               int x0, int y0, int rw, int rh, uint16_t c) {
     for (int y = y0; y < y0 + rh; ++y) {
@@ -118,49 +128,22 @@ void fillRoundRect(uint16_t* buf, int stride, int w, int h,
     }
 }
 
-/// Weak frosted glass: dither dark pixels (~level/16), rest stay clear.
-void fillRoundRectGlass(uint16_t* buf, int stride, int w, int h,
-                        int x0, int y0, int rw, int rh, int rad,
-                        uint16_t c, int level) {
-    if (level < 0) {
-        level = 0;
-    }
-    if (level > 16) {
-        level = 16;
-    }
+/// Soft glass: alpha-blend tint over underlay already in buf.
+void blendRoundRect(uint16_t* buf, int stride, int w, int h,
+                    int x0, int y0, int rw, int rh, int rad,
+                    uint16_t tint, int alpha) {
     for (int y = 0; y < rh; ++y) {
         for (int x = 0; x < rw; ++x) {
             if (!roundInside(x, y, rw, rh, rad)) {
                 continue;
             }
-            if (kBayer4[y & 3][x & 3] < level) {
-                putPx(buf, stride, x0 + x, y0 + y, w, h, c);
+            const int px = x0 + x;
+            const int py = y0 + y;
+            if (px < 0 || py < 0 || px >= w || py >= h) {
+                continue;
             }
-        }
-    }
-}
-
-/// Blit only opaque runs — clear chroma leaves face pixels untouched.
-void blitChroma(embed::display::DisplayService* disp, int dstX, int dstY,
-                int w, int h, const uint16_t* buf) {
-    if (!disp || !buf) {
-        return;
-    }
-    for (int y = 0; y < h; ++y) {
-        const uint16_t* row = buf + y * w;
-        int x = 0;
-        while (x < w) {
-            while (x < w && row[x] == kClear) {
-                ++x;
-            }
-            if (x >= w) {
-                break;
-            }
-            const int x0 = x;
-            while (x < w && row[x] != kClear) {
-                ++x;
-            }
-            disp->drawRgb565(dstX + x0, dstY + y, x - x0, 1, row + x0);
+            uint16_t* p = &buf[py * stride + px];
+            *p = blend565(*p, tint, alpha);
         }
     }
 }
@@ -236,14 +219,13 @@ void paintVolumeStrip(embed::display::DisplayService* disp, int pct) {
     constexpr int kH = 72;
     constexpr int kY = 240 - kH;
 
-    const uint16_t glass  = rgb(18, 22, 28);   // sparse frosted fill
-    const uint16_t digBg  = rgb(10, 12, 16);   // denser under digits
+    const uint16_t glass  = rgb(16, 20, 28);
+    const uint16_t digBg  = rgb(8, 10, 14);
     const uint16_t track  = rgb(48, 54, 61);
-    const uint16_t accent = rgb(88, 166, 255); // soft blue
+    const uint16_t accent = rgb(88, 166, 255);
     const uint16_t text   = rgb(230, 237, 243);
     const uint16_t muted  = rgb(110, 118, 129);
 
-    // Heap buffer — too big for task stack.
     auto* buf = static_cast<uint16_t*>(
         heap_caps_malloc(kW * kH * sizeof(uint16_t), MALLOC_CAP_8BIT));
     if (!buf) {
@@ -251,21 +233,21 @@ void paintVolumeStrip(embed::display::DisplayService* disp, int pct) {
         return;
     }
 
-    // Clear = skip on blit → face shows through.
-    for (int i = 0; i < kW * kH; ++i) {
-        buf[i] = kClear;
+    // Underlay = current face strip from soft FB (true weak glass).
+    if (!disp->readRgb565(0, kY, kW, kH, buf)) {
+        for (int i = 0; i < kW * kH; ++i) {
+            buf[i] = rgb(12, 14, 20);
+        }
+        ESP_LOGW(TAG, "no soft FB — opaque volume strip");
     }
 
-    // Weak glass card (~5/16 coverage) — face shows through.
-    fillRoundRectGlass(buf, kW, kW, kH, 10, 8, 220, 56, 10, glass, 5);
-    // Slightly denser pad under digits for readability.
-    fillRoundRectGlass(buf, kW, kW, kH, 88, 14, 100, 34, 6, digBg, 9);
-    // Top hairline accent
+    // Weak glass (~alpha 90/255), denser pad under digits.
+    blendRoundRect(buf, kW, kW, kH, 10, 8, 220, 56, 10, glass, 90);
+    blendRoundRect(buf, kW, kW, kH, 88, 14, 100, 34, 6, digBg, 140);
     fillRect(buf, kW, kW, kH, 18, 8, 204, 2, accent);
 
     blitSpeaker(buf, kW, kW, kH, 24, 18, text, muted);
 
-    // Big percent digits (scale 4 → 20×28)
     char num[4];
     std::snprintf(num, sizeof(num), "%d", pct);
     const int nlen = static_cast<int>(std::strlen(num));
@@ -280,7 +262,6 @@ void paintVolumeStrip(embed::display::DisplayService* disp, int pct) {
     }
     blitPercent(buf, kW, kW, kH, dx, dy + 8, 2, muted);
 
-    // Progress pill
     constexpr int barX = 24;
     constexpr int barY = 52;
     constexpr int barW = 192;
@@ -292,7 +273,7 @@ void paintVolumeStrip(embed::display::DisplayService* disp, int pct) {
                       fillW < 8 ? 8 : fillW, barH, 4, accent);
     }
 
-    blitChroma(disp, 0, kY, kW, kH, buf);
+    disp->drawRgb565(0, kY, kW, kH, buf);
     heap_caps_free(buf);
 }
 

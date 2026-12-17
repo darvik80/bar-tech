@@ -28,6 +28,18 @@ static constexpr char kUiStateSpeaking[]  = "speaking";
 static constexpr char kUiStateIdle[]      = "idle";
 static constexpr char kSessStatusClosed[] = "closed";
 
+#if defined(CONFIG_BAR_FACE_PROFILE_CAT)
+static constexpr char kFaceIdle[]     = "cat-idle";
+static constexpr char kFaceListen[]   = "cat-listen";
+static constexpr char kFaceThinking[] = "cat-thinking";
+static constexpr char kFaceSpeaking[] = "cat-speaking";
+#else
+static constexpr char kFaceIdle[]     = "barmen-idle";
+static constexpr char kFaceListen[]   = "barmen-listen";
+static constexpr char kFaceThinking[] = "barmen-thinking";
+static constexpr char kFaceSpeaking[] = "barmen-speaking";
+#endif
+
 namespace embed::audio {
 
 // Message passed through encode queue: pool buffer pointer + UDP flags
@@ -41,7 +53,7 @@ struct EncodeFrameMsg {
 void SessionManagerService::onStateChanged(const embed::TransitionTo<SWaitSession>&) {
     ESP_LOGI(TAG, "state: → WaitSession (waiting for RPC cogitor.session.control, timeout 5s)");
     waitTicks_ = 0;
-    requestDisplayAsset("barmen-listen");
+    requestDisplayAsset(kFaceListen);
 }
 
 void SessionManagerService::onStateChanged(const embed::TransitionTo<SRecording>&) {
@@ -63,6 +75,7 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SRecording>
     endOfSpeechSent_   = false;
     wasSpeaking_       = false;
     trailingFrames_    = 0;
+    forceCaptureTicks_ = 0;
     micAccumLen_       = 0;
 
     // Re-enable voice processing (was disabled during Playback for speaker isolation)
@@ -91,12 +104,30 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SRecording>
         // Reset flag to ensure clean state.
         playbackRunning_ = false;
         ESP_LOGI(TAG, "state: → Recording (follow-up listening, 30s window)");
-        requestDisplayAsset("barmen-listen");
     } else {
         ESP_LOGI(TAG, "state: → Recording");
         micFramesQueued_ = 0;
         micFramesSent_   = 0;
+        // VAD may already be silent (or still stuck high) after WaitSession —
+        // arm forced capture. Sync wasSpeaking_ so we do NOT treat entry as a
+        // rising edge (that used to clear forceCaptureTicks_ immediately).
+        forceCaptureTicks_ = kForceCaptureTicks;
+        wasSpeaking_ = isSpeaking_;
+        if (encodeFreeQ_ && encodePendQ_) {
+            uint8_t* buf = nullptr;
+            if (xQueueReceive(encodeFreeQ_, &buf, 0) == pdTRUE) {
+                memset(buf, 0, kUdpFrameBytes);
+                EncodeFrameMsg msg{buf, kFlagStartOfSpeech};
+                xQueueSendToBack(encodePendQ_, &msg, 0);
+                micFramesQueued_++;
+                ESP_LOGI(TAG, "START_OF_SPEECH armed on Recording entry (force=%u ticks, speaking=%d)",
+                         kForceCaptureTicks, (int)isSpeaking_);
+            }
+        }
     }
+    // Listening face while mic is open (wake already set listen in WaitSession;
+    // re-assert here so follow-up / attrs cannot leave wrong face).
+    requestDisplayAsset(kFaceListen);
 }
 
 void SessionManagerService::onStateChanged(const embed::TransitionTo<SPlayback>&) {
@@ -157,7 +188,7 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SPlayback>&
         }
     }
 
-    requestDisplayAsset("barmen-thinking");
+    requestDisplayAsset(kFaceThinking);
 }
 
 void SessionManagerService::onStateChanged(const embed::TransitionTo<SFollowup>&) {
@@ -167,7 +198,8 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SFollowup>&
     // NOTE: Do NOT set playbackRunning_ = false here!
     // The playback task may still have frames in the queue. Let it finish
     // naturally — it will fire EvtResumeListening to return to Recording.
-    requestDisplayAsset("barmen-idle");
+    // Stay on listen — waiting for next utterance, not session end.
+    requestDisplayAsset(kFaceListen);
 }
 
 void SessionManagerService::onStateChanged(const embed::TransitionTo<SIdle>&) {
@@ -175,12 +207,14 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SIdle>&) {
              decodeCount_, decodeErrors_, playCount_, playErrors_, ringBufWrites_, ringBufDrops_, responseFrames_);
     playbackRunning_ = false;  // ensure playback task goes idle
     followUpRecording_ = false;
-    // Re-enable voice processing + wake word for next session
+    sessionRequestPending_ = false;
+    idleEnterTick_ = tickCount_;
+    // Re-enable voice processing; wake-word engine optional (VAD starts sessions).
     if (voice_) {
         voice_->EnableVoiceProcessing(true);
-        voice_->EnableWakeWordDetection(true);
+        voice_->EnableWakeWordDetection(false);
     }
-    requestDisplayAsset("barmen-idle");
+    requestDisplayAsset(kFaceIdle);
 }
 
 void SessionManagerService::onStateChanged(const embed::Nothing&) {
@@ -203,22 +237,23 @@ void SessionManagerService::start() {
         // direct (synchronous) draw is safe here; the sess_display task
         // below is never created in this path.
         if (display_) {
-            display_->showAsset("barmen-idle");
+            display_->showAsset(kFaceIdle);
         }
         return;
     }
     if (!voice_) {
         ESP_LOGE(TAG, "VoiceDetectionService not found — session manager disabled");
         if (display_) {
-            display_->showAsset("barmen-idle");
+            display_->showAsset(kFaceIdle);
         }
         return;
     }
 
-    // Connect signals
+    // Connect signals — VAD starts sessions; WakeNet left off (phrase not needed).
     wakeWordSlot_.connect(voice_->onWakeWord);
     voiceActivitySlot_.connect(voice_->onVoiceActivity);
     attrUpdateSlot_.connect(iot_->onAttributeUpdate);
+    voice_->EnableWakeWordDetection(false);
 
     // Register RPC handler for session control
     iot_->rpc().add("cogitor.session.control",
@@ -281,7 +316,7 @@ void SessionManagerService::start() {
         return;
     }
     encodeFreeQ_ = xQueueCreate(kEncodePoolSize, sizeof(uint8_t*));
-    encodePendQ_ = xQueueCreate(2, sizeof(EncodeFrameMsg));
+    encodePendQ_ = xQueueCreate(kEncodePoolSize, sizeof(EncodeFrameMsg));
     if (!encodeFreeQ_ || !encodePendQ_) {
         ESP_LOGE(TAG, "encode queue alloc failed");
         return;
@@ -324,7 +359,7 @@ void SessionManagerService::start() {
 
     ESP_LOGI(TAG, "heap after all tasks: %u bytes free",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
-    requestDisplayAsset("barmen-idle");
+    requestDisplayAsset(kFaceIdle);
 
     ESP_LOGI(TAG, "started — Idle");
 }
@@ -395,7 +430,12 @@ void SessionManagerService::onWakeWord(const WakeWordDetected& msg, void* ctx) {
 void SessionManagerService::onVoiceActivity(const VoiceActivityEvent& msg, void* ctx) {
     auto* self = static_cast<SessionManagerService*>(ctx);
     if (!self) return;
-    self->isSpeaking_ = (msg.vadState == 1);
+    const bool speaking = (msg.vadState == 1);
+    self->isSpeaking_ = speaking;
+    // Phase1: no wake word — VAD speech while Idle opens the session.
+    if (speaking) {
+        self->maybeStartFromVad();
+    }
 }
 
 void SessionManagerService::onAttributeUpdate(
@@ -479,33 +519,52 @@ void SessionManagerService::onPourRpc(
 // ── Event handlers ─────────────────────────────────────────────────────
 
 void SessionManagerService::handleWakeWord(const WakeWordDetected& msg) {
+    // WakeNet/MultiNet kept as optional backup; primary trigger is VAD.
     ESP_LOGI(TAG, "=== WAKE WORD detected (cmd_id=%u) ===", msg.wakeWordId);
+    requestSessionFromIdle("wake_word");
+}
 
-    // Wake word only starts a session from Idle. In every other state the
-    // state machine silently drops EvtWakeWord — log it instead of losing it.
+void SessionManagerService::maybeStartFromVad() {
+    requestSessionFromIdle("vad");
+}
+
+void SessionManagerService::requestSessionFromIdle(const char* reason) {
     if (!std::holds_alternative<SIdle*>(getCurrentState())) {
-        ESP_LOGW(TAG, "wake word ignored — session already active (state != Idle)");
         return;
     }
+    // Cool-down after previous session so trailing VAD does not reopen.
+    if (tickCount_ - idleEnterTick_ < kVadStartCooldownTicks) {
+        return;
+    }
+    if (sessionRequestPending_) {
+        return;
+    }
+    sessionRequestPending_ = true;
 
-    // Publish wake_word event via MQTT — this is the trigger that makes
-    // ctrl-center send the cogitor.session.control(start) RPC back to us.
+    ESP_LOGI(TAG, "=== SPEECH trigger (%s) — request session ===",
+             reason ? reason : "?");
+
+    // Same MQTT event bar-core already handles as session start.
     if (iot_) {
         char json[256];
         snprintf(json, sizeof(json),
-                 "{\"type\":\"wake_word\",\"ts\":%lld}",
-                 static_cast<long long>(esp_timer_get_time() / 1000));
+                 "{\"type\":\"wake_word\",\"ts\":%lld,\"reason\":\"%s\"}",
+                 static_cast<long long>(esp_timer_get_time() / 1000),
+                 reason ? reason : "speech");
         const int msgId = iot_->publishEvents(json);
         if (msgId < 0) {
             ESP_LOGE(TAG, "wake_word event NOT published (MQTT down?) — session will not start");
-        } else {
-            ESP_LOGI(TAG, "wake_word event published (msgId=%d) — waiting for cogitor.session.control", msgId);
+            sessionRequestPending_ = false;
+            return;
         }
+        ESP_LOGI(TAG, "wake_word event published (msgId=%d reason=%s)", msgId,
+                 reason ? reason : "?");
     } else {
-        ESP_LOGE(TAG, "no IotService — wake_word event not published, session impossible");
+        ESP_LOGE(TAG, "no IotService — session impossible");
+        sessionRequestPending_ = false;
+        return;
     }
 
-    // Dispatch through state machine (only handled in SIdle)
     this->handle(EvtWakeWord{});
 }
 
@@ -755,10 +814,10 @@ void SessionManagerService::processMicFrame(const int16_t* samples,
     // so no frames arrive here during TTS — no speaker→mic feedback possible.
     // When we're in Recording, voice processing is ON and all frames are valid.
 
-    // Detect speech start (rising edge of isSpeaking_)
+    // Detect speech start (rising edge of isSpeaking_) — only after entry sync.
     if (isSpeaking_ && !wasSpeaking_) {
         trailingFrames_ = 5;  // send a few frames after speech ends
-        // Queue a silence frame with START_OF_SPEECH flag to mark beginning
+        forceCaptureTicks_ = 0;  // real speech — hand off to VAD trailing
         uint8_t* buf = nullptr;
         if (xQueueReceive(encodeFreeQ_, &buf, 0) == pdTRUE) {
             memset(buf, 0, kUdpFrameBytes);
@@ -770,9 +829,11 @@ void SessionManagerService::processMicFrame(const int16_t* samples,
     }
     wasSpeaking_ = isSpeaking_;
 
-    // Only accumulate and send when VAD detects speech or trailing frames remain
-    if (!isSpeaking_ && trailingFrames_ == 0) {
-        // No speech — drop frame
+    // forceCaptureTicks_ counts down in tick() @20ms — do not touch here.
+    const bool inForceWindow = forceCaptureTicks_ > 0;
+
+    // Send while speaking, trailing after speech, or forced capture after VAD start.
+    if (!isSpeaking_ && trailingFrames_ == 0 && !inForceWindow) {
         return;
     }
 
@@ -799,18 +860,15 @@ void SessionManagerService::processMicFrame(const int16_t* samples,
             memcpy(buf, micAccum_, kUdpFrameBytes);
             micAccumLen_ = 0;
 
-            // Determine flags
+            // Determine flags — EOS only when a trailing countdown hits 0,
+            // never on bare silence (that used to kill force-capture on frame 1).
             uint8_t flags = 0;
-            if (!isSpeaking_) {
-                // Trailing frame after speech ended
-                if (trailingFrames_ > 0) {
-                    trailingFrames_--;
-                }
+            if (!isSpeaking_ && trailingFrames_ > 0) {
+                trailingFrames_--;
                 if (trailingFrames_ == 0 && !endOfSpeechSent_) {
-                    // Last trailing frame — mark end of speech
                     flags |= kFlagEndOfSpeech;
                     endOfSpeechSent_ = true;
-                    ESP_LOGI(TAG, "END_OF_SPEECH sent (after %u trailing frames)", 5);
+                    ESP_LOGI(TAG, "END_OF_SPEECH sent");
                 }
             }
 
@@ -850,7 +908,7 @@ void SessionManagerService::onResponseFrame(const uint8_t* payload,
             self->lastAudioTick_ = self->tickCount_;
 
             // Switch display to speaking via display task
-            self->requestDisplayAsset("barmen-speaking");
+            self->requestDisplayAsset(kFaceSpeaking);
         }
     } else {
         if (self->responseFrames_ <= 3) {
@@ -951,6 +1009,16 @@ void SessionManagerService::tick() {
             endOfSpeechSent_ = false;  // reset — new speech can trigger END_OF_SPEECH again
         } else {
             silenceTicks_++;
+        }
+
+        // Force-capture window (phase1 / late RPC): countdown here @20ms.
+        if (forceCaptureTicks_ > 0) {
+            forceCaptureTicks_--;
+            if (forceCaptureTicks_ == 0 && !isSpeaking_ && !endOfSpeechSent_
+                && trailingFrames_ == 0) {
+                trailingFrames_ = 3;  // last packets carry EOS
+                ESP_LOGI(TAG, "force-capture window ended — arm EOS trailing");
+            }
         }
 
         // Follow-up recording: 30s of silence → Idle (user had their chance)

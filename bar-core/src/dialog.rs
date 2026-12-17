@@ -1,8 +1,8 @@
 use anyhow::Result;
 use async_trait::async_trait;
-use bar_llm::LlmClient;
-use bar_rag::RagIndex;
-use bar_storage::{Database, Message};
+use crate::llm::LlmClient;
+use crate::rag::RagIndex;
+use crate::storage::{Database, Message};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tracing::{info, warn};

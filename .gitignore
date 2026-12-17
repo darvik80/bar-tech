@@ -45,3 +45,5 @@ promt.md
 bar-face/*.log
 
 bar-core/.plugin-register.json
+
+bar-core/data/recordings/*.wav

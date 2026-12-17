@@ -50,7 +50,8 @@ SPI mode **3**, invert on, RGB order.
 
 Short / hold: ±8 on ES8311 DAC register (also RPC `vol+` / `vol-`).
 
-Speak: profile WAV (`barmen-speak.wav` / `cat-speak.wav`) → `AudioBusService`.  
+Speak: profile WAV (`barmen-speak.wav` / `cat-speak.wav`) → `AudioBusService` **once at boot** only.  
+Voice on (`BAR_FACE_ENABLE_VOICE`): SessionManager + wake word + Opus UDP to bar-core.  
 Profiles: menuconfig → Bar-face app → Face / voice profile.  
 Do **not** PWM on GPIO13 — that is TFT CS.
 

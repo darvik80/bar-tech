@@ -1,21 +1,31 @@
+mod api;
+mod config;
+mod dialog;
+mod llm;
+mod media;
+mod mqtt;
 mod pour;
+mod rag;
+mod storage;
+mod voice;
 
 use anyhow::{Context, Result};
-use bar_api::{router, ApiState};
-use bar_config::AppConfig;
-use bar_dialog::{DialogEngine, PourExecutor};
-use bar_llm::LlmClient;
-use bar_media::{SpeechComplete, UdpServer};
-use bar_mqtt::{
+use api::{router, ApiState};
+use config::{AppConfig, VoicePhase};
+use dialog::{DialogEngine, PourExecutor};
+use llm::LlmClient;
+use media::{SpeechComplete, UdpServer};
+use mqtt::{
     device_id_from_topic, product_id_from_topic, MqttEvent, MqttPlugin, SharedMqtt,
 };
-use bar_rag::RagIndex;
-use bar_storage::Database;
-use bar_voice::{build_stt, build_tts, SttEngine, TtsEngine};
 use pour::MqttPourExecutor;
+use rag::RagIndex;
+use storage::Database;
+use voice::{build_stt, build_tts, pcm16_to_wav, SttEngine, TtsEngine};
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{error, info, warn};
 
 #[tokio::main]
@@ -43,10 +53,13 @@ async fn main() -> Result<()> {
 
     let llm = LlmClient::new(&cfg.llm, &cfg.rag.embed_model)?;
     let rag = Arc::new(RagIndex::new(cfg.rag.clone(), db.clone(), llm.clone()));
-    // Best-effort index; works without API key as empty
-    match rag.reindex().await {
-        Ok(n) => info!(chunks = n, "rag ready"),
-        Err(e) => warn!(error = %e, "rag reindex skipped"),
+    if cfg.voice.phase == VoicePhase::Full {
+        match rag.reindex().await {
+            Ok(n) => info!(chunks = n, "rag ready"),
+            Err(e) => warn!(error = %e, "rag reindex skipped"),
+        }
+    } else {
+        info!("voice.phase=record — skip rag reindex");
     }
 
     let (mqtt, mut mqtt_rx) = MqttPlugin::connect(cfg.mqtt.clone()).await?;
@@ -54,17 +67,6 @@ async fn main() -> Result<()> {
 
     let (udp, mut speech_rx) = UdpServer::bind(cfg.audio.clone()).await?;
     let udp = Arc::new(udp);
-
-    let stt: Arc<dyn SttEngine> = Arc::from(build_stt(&cfg.stt)?);
-    let tts: Arc<dyn TtsEngine> = Arc::from(build_tts(&cfg.tts)?);
-
-    let pour: Arc<dyn PourExecutor> = Arc::new(MqttPourExecutor::new(mqtt.clone()));
-    let dialog = Arc::new(DialogEngine::new(
-        db.clone(),
-        llm.clone(),
-        rag.clone(),
-        pour,
-    ));
 
     let api_state = ApiState {
         db: db.clone(),
@@ -90,20 +92,49 @@ async fn main() -> Result<()> {
         }
     });
 
-    let mqtt_s = mqtt.clone();
-    let udp_s = udp.clone();
-    let dialog_s = dialog.clone();
-    let stt_s = stt.clone();
-    let tts_s = tts.clone();
-    tokio::spawn(async move {
-        while let Some(speech) = speech_rx.recv().await {
-            if let Err(e) =
-                process_speech(&mqtt_s, &udp_s, &dialog_s, &stt_s, &tts_s, speech).await
-            {
-                error!(error = %e, "speech pipeline error");
-            }
+    let phase = cfg.voice.phase;
+    let recordings_dir = cfg.voice.recordings_dir.clone();
+    info!(?phase, %recordings_dir, "voice pipeline");
+
+    match phase {
+        VoicePhase::Record => {
+            std::fs::create_dir_all(&recordings_dir)
+                .with_context(|| format!("create recordings dir {recordings_dir}"))?;
+            let mqtt_s = mqtt.clone();
+            let udp_s = udp.clone();
+            tokio::spawn(async move {
+                while let Some(speech) = speech_rx.recv().await {
+                    if let Err(e) =
+                        process_speech_record(&mqtt_s, &udp_s, &recordings_dir, speech).await
+                    {
+                        error!(error = %e, "record pipeline error");
+                    }
+                }
+            });
         }
-    });
+        VoicePhase::Full => {
+            let stt: Arc<dyn SttEngine> = Arc::from(build_stt(&cfg.stt)?);
+            let tts: Arc<dyn TtsEngine> = Arc::from(build_tts(&cfg.tts)?);
+            let pour: Arc<dyn PourExecutor> = Arc::new(MqttPourExecutor::new(mqtt.clone()));
+            let dialog = Arc::new(DialogEngine::new(
+                db.clone(),
+                llm,
+                rag.clone(),
+                pour,
+            ));
+            let mqtt_s = mqtt.clone();
+            let udp_s = udp.clone();
+            tokio::spawn(async move {
+                while let Some(speech) = speech_rx.recv().await {
+                    if let Err(e) =
+                        process_speech_full(&mqtt_s, &udp_s, &dialog, &stt, &tts, speech).await
+                    {
+                        error!(error = %e, "speech pipeline error");
+                    }
+                }
+            });
+        }
+    }
 
     info!("bar-core started");
     tokio::signal::ctrl_c().await?;
@@ -208,7 +239,80 @@ async fn start_voice_session(
     Ok(())
 }
 
-async fn process_speech(
+/// Phase1: write WAV, keep listen face during capture, close session → idle (no STT/TTS).
+async fn process_speech_record(
+    mqtt: &SharedMqtt,
+    udp: &Arc<UdpServer>,
+    recordings_dir: &str,
+    speech: SpeechComplete,
+) -> Result<()> {
+    let device_id = speech.device_id.clone();
+    let session_id = speech.session_id.clone();
+    let ms = (speech.pcm.len() as f64 / (16000.0 * 2.0) * 1000.0) as u64;
+
+    // Do NOT publish ui_state=thinking — face would leave listen for Playback.
+    let path = write_recording(recordings_dir, &device_id, &session_id, &speech.pcm)?;
+    info!(
+        %device_id,
+        session = %session_id,
+        path = %path.display(),
+        pcm_bytes = speech.pcm.len(),
+        duration_ms = ms,
+        "recorded utterance"
+    );
+
+    udp.remove_session_by_session_id(&session_id).await;
+    mqtt.publish_attributes(
+        &device_id,
+        json!({
+            "ui_state": "idle",
+            "ui_text": "",
+            "session_status": "closed",
+            "session_id": session_id,
+        }),
+    )
+    .await?;
+    Ok(())
+}
+
+fn write_recording(
+    dir: &str,
+    device_id: &str,
+    session_id: &str,
+    pcm: &[u8],
+) -> Result<PathBuf> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let safe_device: String = device_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe_sess: String = session_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let name = format!("{safe_device}_{safe_sess}_{ts}.wav");
+    let path = Path::new(dir).join(name);
+    let wav = pcm16_to_wav(pcm, 16000);
+    std::fs::write(&path, wav).with_context(|| format!("write {}", path.display()))?;
+    Ok(path)
+}
+
+async fn process_speech_full(
     mqtt: &SharedMqtt,
     udp: &Arc<UdpServer>,
     dialog: &Arc<DialogEngine>,

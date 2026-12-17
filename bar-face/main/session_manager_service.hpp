@@ -129,6 +129,8 @@ private:
     // ── Event handlers (side-effects + state dispatch) ─────────────────
 
     void handleWakeWord(const WakeWordDetected& msg);
+    void maybeStartFromVad();
+    void requestSessionFromIdle(const char* reason);
     void handleSessionStart(const cogitor::iot::RpcParams& params);
     void handleSessionStop(const cogitor::iot::RpcParams& params);
     void handleAttrUpdate(const char* json);
@@ -158,7 +160,7 @@ private:
 
     // ── OPUS codec tasks (separate encode + decode) ───────────────────
 
-    static constexpr size_t kEncodePoolSize    = 4;
+    static constexpr size_t kEncodePoolSize    = 8;
     static constexpr size_t kEncodeTaskStack   = 28000;  // encode (SILK path) is stack-heavy
     // Decode-only task — far lighter than encode (xiaozhi runs BOTH directions
     // in one 24KB task). 16KB leaves headroom while fitting the largest
@@ -202,6 +204,13 @@ private:
     bool     endOfSpeechSent_  = false;  ///< true once END_OF_SPEECH flag sent for current silence period
     bool     wasSpeaking_      = false;  ///< previous isSpeaking_ state for edge detection
     uint8_t  trailingFrames_   = 0;      ///< frames to send after speech ends (natural cutoff)
+    bool     sessionRequestPending_ = false; ///< Idle→WaitSession request in flight
+    uint32_t idleEnterTick_    = 0;      ///< tickCount_ when entered Idle (VAD cool-down)
+    static constexpr uint32_t kVadStartCooldownTicks = 50; // ~1s at 20ms tick
+    /// After VAD→WaitSession, speech may already be over — still uplink briefly.
+    /// Decremented in tick() (20ms), not in mic callback.
+    uint32_t forceCaptureTicks_ = 0;
+    static constexpr uint32_t kForceCaptureTicks = 150; // ~3s mic uplink @20ms tick
     // NOTE: speaker→mic feedback prevention is now handled by
     // VoiceDetectionService::EnableVoiceProcessing(false) during Playback state.
 

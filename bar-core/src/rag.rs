@@ -1,7 +1,7 @@
 use anyhow::Result;
-use bar_config::RagConfig;
-use bar_llm::LlmClient;
-use bar_storage::Database;
+use crate::config::RagConfig;
+use crate::llm::LlmClient;
+use crate::storage::Database;
 use std::path::Path;
 use tracing::{info, warn};
 

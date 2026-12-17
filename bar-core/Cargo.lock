@@ -114,147 +114,31 @@ dependencies = [
 ]
 
 [[package]]
-name = "bar-api"
-version = "0.1.1"
-dependencies = [
- "anyhow",
- "axum",
- "bar-rag",
- "bar-storage",
- "serde",
- "serde_json",
- "tokio",
- "tower-http",
- "tracing",
-]
-
-[[package]]
-name = "bar-config"
-version = "0.1.1"
-dependencies = [
- "anyhow",
- "serde",
- "serde_yaml",
-]
-
-[[package]]
 name = "bar-core"
 version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
  "axum",
- "bar-api",
- "bar-config",
- "bar-dialog",
- "bar-llm",
- "bar-media",
- "bar-mqtt",
- "bar-rag",
- "bar-storage",
- "bar-voice",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "bar-dialog"
-version = "0.1.1"
-dependencies = [
- "anyhow",
- "async-trait",
- "bar-llm",
- "bar-mqtt",
- "bar-rag",
- "bar-storage",
- "serde_json",
- "tracing",
-]
-
-[[package]]
-name = "bar-llm"
-version = "0.1.1"
-dependencies = [
- "anyhow",
- "bar-config",
- "reqwest",
- "serde",
- "serde_json",
- "tracing",
-]
-
-[[package]]
-name = "bar-media"
-version = "0.1.1"
-dependencies = [
- "anyhow",
- "bar-config",
+ "base64 0.22.1",
  "bytes",
+ "chrono",
+ "futures-util",
  "libopus_sys",
  "rand 0.8.8",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "bar-mqtt"
-version = "0.1.1"
-dependencies = [
- "anyhow",
- "bar-config",
  "reqwest",
  "rumqttc",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "bar-rag"
-version = "0.1.1"
-dependencies = [
- "anyhow",
- "bar-config",
- "bar-llm",
- "bar-storage",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "bar-storage"
-version = "0.1.1"
-dependencies = [
- "anyhow",
- "bar-config",
- "chrono",
  "rusqlite",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "bar-voice"
-version = "0.1.1"
-dependencies = [
- "anyhow",
- "async-trait",
- "bar-config",
- "base64 0.22.1",
- "reqwest",
- "serde",
- "serde_json",
+ "serde_yaml",
  "tempfile",
  "tokio",
+ "tower-http",
  "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
 ]
 
 [[package]]

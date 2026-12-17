@@ -47,7 +47,7 @@ Requires CMake (bundled libopus):
 
 ```powershell
 $env:OPUS_BUNDLED = "1"
-cargo build -p bar-core
+cargo build
 ```
 
 ## Run
@@ -58,10 +58,16 @@ copy config.example.yaml config.yaml
 $env:OPUS_BUNDLED = "1"
 # optional first-time register:
 # $env:IOT_ADMIN_TOKEN = "..."
-cargo run -p bar-core
+cargo run
 ```
 
-Config path: `cargo run -p bar-core -- path\to\config.yaml`
+Config path: `cargo run -- path\to\config.yaml`
+
+### Voice phase 1 (record)
+
+`voice.phase: record` (default in example): on `END_OF_SPEECH` writes
+`data/recordings/{device}_{session}_{ts}.wav` and sets `ui_state=idle`.
+No STT/LLM/TTS. Set `voice.phase: full` for the dialog pipeline.
 
 ## HTTP
 
@@ -71,6 +77,8 @@ Config path: `cargo run -p bar-core -- path\to\config.yaml`
 | GET | `/v1/devices` | Known devices |
 | POST | `/v1/rag/reload` | Re-embed `data/knowledge/*.md` |
 
-## Crates
+## Layout
 
-`bar-config`, `bar-mqtt`, `bar-media`, `bar-voice`, `bar-llm`, `bar-rag`, `bar-dialog`, `bar-storage`, `bar-api`, `bar-core` (binary).
+Single package (no workspace). Modules under `src/`:
+
+`config`, `mqtt`, `media/` (udp+opus), `voice/` (stt/tts), `llm`, `rag`, `dialog`, `storage`, `api`, `main`.

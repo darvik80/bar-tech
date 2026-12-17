@@ -1,8 +1,8 @@
-use crate::wav::{pcm16_to_wav, resample_i16_to_16k};
-use crate::{SttEngine, TtsEngine};
+use super::wav::{pcm16_to_wav, resample_i16_to_16k};
+use super::{SttEngine, TtsEngine};
+use crate::config::CloudVoiceConfig;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
-use bar_config::CloudVoiceConfig;
 use reqwest::Client;
 use serde_json::json;
 use tracing::debug;
@@ -19,7 +19,7 @@ impl CloudStt {
         Ok(Self {
             http: Client::new(),
             base_url: cfg.base_url.trim_end_matches('/').to_string(),
-            api_key: bar_config::AppConfig::resolve_api_key(&cfg.api_key_env),
+            api_key: crate::config::AppConfig::resolve_api_key(&cfg.api_key_env),
             model: cfg.model.clone(),
         })
     }
@@ -70,7 +70,7 @@ impl CloudTts {
         Ok(Self {
             http: Client::new(),
             base_url: cfg.base_url.trim_end_matches('/').to_string(),
-            api_key: bar_config::AppConfig::resolve_api_key(&cfg.api_key_env),
+            api_key: crate::config::AppConfig::resolve_api_key(&cfg.api_key_env),
             model: cfg.model.clone(),
             voice: cfg.voice.clone().unwrap_or_else(|| "alloy".into()),
         })

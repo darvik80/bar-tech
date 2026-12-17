@@ -1,4 +1,4 @@
-use crate::opus::OpusCodec;
+use super::opus::OpusCodec;
 use std::net::SocketAddr;
 use std::time::Instant;
 

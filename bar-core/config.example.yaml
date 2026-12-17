@@ -26,6 +26,11 @@ audio:
   udp_port: 50004
   advertise_ip: "192.168.1.28"
 
+# Phase1: record = Opus→WAV only. full = STT→dialog→TTS.
+voice:
+  phase: record
+  recordings_dir: "data/recordings"
+
 stt:
   mode: local   # local | cloud
   local:

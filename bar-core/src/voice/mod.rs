@@ -4,7 +4,7 @@ mod wav;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use bar_config::{SttConfig, TtsConfig, VoiceMode};
+use crate::config::{SttConfig, TtsConfig, VoiceMode};
 use cloud::{CloudStt, CloudTts};
 use local::{LocalStt, LocalTts};
 
