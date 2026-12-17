@@ -43,3 +43,5 @@ promt.md
 # CLion / local build trees
 **/cmake-build-*/
 bar-face/*.log
+
+bar-core/.plugin-register.json
