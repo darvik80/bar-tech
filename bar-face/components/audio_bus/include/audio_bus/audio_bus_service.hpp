@@ -23,14 +23,14 @@ public:
     void stop() override;
 
     /// Воспроизвести PCM-сэмплы (16-bit signed, mono).
-    /// Блокирующий вызов — ждёт завершения записи в DMA-буфер.
+    /// Блокирующий вызов - ждёт завершения записи в DMA-буфер.
     /// @param samples  указатель на массив сэмплов
     /// @param count    количество сэмплов (не байт)
     /// @return true если все сэмплы успешно записаны
     bool play(const int16_t* samples, size_t count);
 
     /// Прочитать PCM-сэмплы с микрофона (16-bit signed, mono).
-    /// Блокирующий вызов — ждёт поступления данных из DMA-буфера.
+    /// Блокирующий вызов - ждёт поступления данных из DMA-буфера.
     /// @param buffer   указатель на буфер для приёма
     /// @param count    количество сэмплов для чтения
     /// @return количество прочитанных сэмплов (может быть меньше count при ошибке)
@@ -41,7 +41,7 @@ public:
     /// @param durationMs duration in milliseconds
     void playBeep(int freqHz, int durationMs);
 
-    /// Speak pinyin text (stub — not implemented).
+    /// Speak pinyin text (stub - not implemented).
     /// @return false always
     bool speak(const char* pinyin);
 

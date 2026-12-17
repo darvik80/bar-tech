@@ -11,6 +11,7 @@
 #include "model_path.h"
 
 #include "embed/registry.hpp"
+#include "embed/heap.hpp"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
@@ -20,7 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 
-static constexpr char TAG[] = "VoiceDet";
+static constexpr char TAG[] = "vd";
 
 static constexpr int kSampleRate = 16000;
 
@@ -41,19 +42,23 @@ struct TaskCtx {
 
 } // namespace
 
-// ── Feed task: AudioBus (mic) → AFE + audio callbacks ──────────────────
+// ── Feed task: AudioBus (mic) -> AFE + audio callbacks ──────────────────
 
 void VoiceDetectionService::feedTaskEntry(void* arg) {
     auto* ctx = static_cast<TaskCtx*>(arg);
     const int bufBytes = ctx->feedChunkSize * ctx->feedNch * static_cast<int>(sizeof(int16_t));
-    auto* buff = static_cast<int16_t*>(malloc(bufBytes));
+    // Prefer PSRAM when CONFIG_EMBED_PREFER_PSRAM + SPIRAM present.
+    auto* buff = static_cast<int16_t*>(
+        embed::heap::mallocPreferPsram(static_cast<size_t>(bufBytes)));
     if (!buff) {
         ESP_LOGE(TAG, "feed buffer alloc failed (%d bytes)", bufBytes);
         vTaskDelete(nullptr);
         return;
     }
 
-    ESP_LOGI(TAG, "feed task started (chunk=%d ch=%d)", ctx->feedChunkSize, ctx->feedNch);
+    ESP_LOGI(TAG, "feed task started (chunk=%d ch=%d, prefer_psram=%d)",
+             ctx->feedChunkSize, ctx->feedNch,
+             (int)embed::heap::preferPsram());
 
     while (ctx->self->running_) {
         size_t samplesRead = ctx->audioBus->record(
@@ -61,29 +66,63 @@ void VoiceDetectionService::feedTaskEntry(void* arg) {
         if (samplesRead == 0) {
             continue;
         }
+        // Raw mic -> AFE only. Uplink/MultiNet consume AFE fetch output (NS).
         ctx->afeHandle->feed(ctx->afeData, buff);
+    }
 
-        // Forward raw PCM to all registered callbacks + MultiNet
-        // (only when voice processing is enabled — prevents speaker→mic feedback)
-        if (ctx->self->voiceProcessingEnabled_) {
-            // ── MultiNet command-word detection ──
+    embed::heap::free(buff);
+    ESP_LOGI(TAG, "feed task stopped - wait delete");
+    // stop() owns deleteTask; do not self-delete.
+    for (;;) {
+        vTaskDelay(portMAX_DELAY);
+    }
+}
+
+// ── Fetch task: AFE -> Signal emit ──────────────────────────────────────
+
+void VoiceDetectionService::fetchTaskEntry(void* arg) {
+    auto* ctx = static_cast<TaskCtx*>(arg);
+
+    ESP_LOGI(TAG, "fetch task started (AFE PCM uplink)");
+
+    while (ctx->self->running_) {
+        afe_fetch_result_t* res = ctx->afeHandle->fetch(ctx->afeData);
+        if (!res || res->ret_value == ESP_FAIL) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+
+        // Skip all event emission when voice processing is disabled
+        // (TTS playback in progress - speaker -> mic feedback prevention)
+        if (!ctx->self->voiceProcessingEnabled_) {
+            continue;
+        }
+
+        ctx->self->frameIndex_++;
+
+        // AFE-processed PCM (NS) -> uplink callbacks. data_size is bytes.
+        if (res->data && res->data_size > 0) {
+            const size_t nSamples =
+                static_cast<size_t>(res->data_size) / sizeof(int16_t);
+
             if (ctx->self->wakeWordEnabled_ && ctx->self->hasMultiNet_) {
                 ctx->self->mnBuffer_.insert(
-                    ctx->self->mnBuffer_.end(), buff, buff + samplesRead);
+                    ctx->self->mnBuffer_.end(),
+                    res->data, res->data + static_cast<std::ptrdiff_t>(nSamples));
                 auto* mnIface = static_cast<const esp_mn_iface_t*>(ctx->self->mnHandle_);
                 while (static_cast<int>(ctx->self->mnBuffer_.size()) >= ctx->self->mnChunkSize_) {
                     esp_mn_state_t mnState = mnIface->detect(
                         static_cast<model_iface_data_t*>(ctx->self->mnModelData_),
                         ctx->self->mnBuffer_.data());
                     if (mnState == ESP_MN_STATE_DETECTED) {
-                        esp_mn_results_t* res = mnIface->get_results(
+                        esp_mn_results_t* mnRes = mnIface->get_results(
                             static_cast<model_iface_data_t*>(ctx->self->mnModelData_));
-                        for (int i = 0; i < res->num; i++) {
+                        for (int i = 0; i < mnRes->num; i++) {
                             ESP_LOGI(TAG, "MultiNet detected: cmd=%d str='%s' prob=%.2f",
-                                     res->command_id[i], res->string, res->prob[i]);
+                                     mnRes->command_id[i], mnRes->string, mnRes->prob[i]);
                             WakeWordDetected msg{};
-                            msg.wakeWordId = 200 + res->command_id[i];
-                            msg.threshold  = static_cast<int32_t>(res->prob[i] * 100);
+                            msg.wakeWordId = 200 + mnRes->command_id[i];
+                            msg.threshold  = static_cast<int32_t>(mnRes->prob[i] * 100);
                             ctx->self->onWakeWord.emit(msg);
                         }
                         mnIface->clean(static_cast<model_iface_data_t*>(ctx->self->mnModelData_));
@@ -99,38 +138,10 @@ void VoiceDetectionService::feedTaskEntry(void* arg) {
             for (int i = 0; i < VoiceDetectionService::kMaxAudioFrameCallbacks; i++) {
                 auto& entry = ctx->self->audioFrameCbs_[i];
                 if (entry.cb) {
-                    entry.cb(buff, samplesRead, entry.ctx);
+                    entry.cb(res->data, nSamples, entry.ctx);
                 }
             }
         }
-    }
-
-    free(buff);
-    ESP_LOGI(TAG, "feed task stopped");
-    vTaskDelete(nullptr);
-}
-
-// ── Fetch task: AFE → Signal emit ──────────────────────────────────────
-
-void VoiceDetectionService::fetchTaskEntry(void* arg) {
-    auto* ctx = static_cast<TaskCtx*>(arg);
-
-    ESP_LOGI(TAG, "fetch task started");
-
-    while (ctx->self->running_) {
-        afe_fetch_result_t* res = ctx->afeHandle->fetch(ctx->afeData);
-        if (!res || res->ret_value == ESP_FAIL) {
-            vTaskDelay(pdMS_TO_TICKS(10));
-            continue;
-        }
-
-        // Skip all event emission when voice processing is disabled
-        // (TTS playback in progress — speaker → mic feedback prevention)
-        if (!ctx->self->voiceProcessingEnabled_) {
-            continue;
-        }
-
-        ctx->self->frameIndex_++;
 
         // ── Wake-word trigger (WakeNet) ──
         if (ctx->self->wakeWordEnabled_ && ctx->self->hasWakeNet_ && res->wakeup_state == WAKENET_DETECTED) {
@@ -148,8 +159,10 @@ void VoiceDetectionService::fetchTaskEntry(void* arg) {
         ctx->self->onVoiceActivity.emit(vadMsg);
     }
 
-    ESP_LOGI(TAG, "fetch task stopped");
-    vTaskDelete(nullptr);
+    ESP_LOGI(TAG, "fetch task stopped - wait delete");
+    for (;;) {
+        vTaskDelay(portMAX_DELAY);
+    }
 }
 
 // ── setAudioFrameCallback ──────────────────────────────────────────────
@@ -223,16 +236,16 @@ void VoiceDetectionService::start() {
     // ── Check AudioBusService availability ──
     auto* audioBus = embed::ServiceRegistry::instance().getService<embed::audio::AudioBusService>();
     if (!audioBus || !audioBus->isReady()) {
-        ESP_LOGE(TAG, "AudioBusService not available — voice detection disabled");
+        ESP_LOGE(TAG, "AudioBusService not available - voice detection disabled");
         return;
     }
 
     // ── Discover compiled-in speech models ──
     srmodel_list_t* models = esp_srmodel_init("model");
     if (!models) {
-        ESP_LOGE(TAG, "esp_srmodel_init returned NULL — "
+        ESP_LOGE(TAG, "esp_srmodel_init returned NULL - "
                        "select a WakeNet model in menuconfig: "
-                       "Component config → ESP-SR → WakeNet");
+                       "Component config -> ESP-SR -> WakeNet");
         return;
     }
 
@@ -245,7 +258,7 @@ void VoiceDetectionService::start() {
 
     hasWakeNet_ = afeConfig->wakenet_init && afeConfig->wakenet_model_name != nullptr;
     if (!hasWakeNet_) {
-        ESP_LOGW(TAG, "no WakeNet model compiled — VAD only");
+        ESP_LOGW(TAG, "no WakeNet model compiled - VAD only");
     } else {
         ESP_LOGI(TAG, "WakeNet model: %s", afeConfig->wakenet_model_name);
     }
@@ -270,20 +283,24 @@ void VoiceDetectionService::start() {
     ctx.feedChunkSize = feedChunkSize;
     ctx.feedNch       = feedNch;
 
-    xTaskCreatePinnedToCore(feedTaskEntry, "vd_feed",
-                            CONFIG_EMBED_VOICE_DETECTION_FEED_TASK_STACK,
-                            &ctx, 5, &feedTask_, 1);
-    if (!feedTask_) {
+    if (embed::heap::createPinnedPreferPsram(
+            feedTaskEntry, "vd_feed",
+            CONFIG_EMBED_VOICE_DETECTION_FEED_TASK_STACK,
+            &ctx, 5, &feedTask_, 1, &feedExtStack_) != pdPASS) {
         ESP_LOGE(TAG, "feed task create failed");
+        feedTask_ = nullptr;
+        feedExtStack_ = false;
         stop();
         return;
     }
 
-    xTaskCreatePinnedToCore(fetchTaskEntry, "vd_fetch",
-                            CONFIG_EMBED_VOICE_DETECTION_FETCH_TASK_STACK,
-                            &ctx, 5, &fetchTask_, 0);
-    if (!fetchTask_) {
+    if (embed::heap::createPinnedPreferPsram(
+            fetchTaskEntry, "vd_fetch",
+            CONFIG_EMBED_VOICE_DETECTION_FETCH_TASK_STACK,
+            &ctx, 5, &fetchTask_, 0, &fetchExtStack_) != pdPASS) {
         ESP_LOGE(TAG, "fetch task create failed");
+        fetchTask_ = nullptr;
+        fetchExtStack_ = false;
         stop();
         return;
     }
@@ -293,6 +310,7 @@ void VoiceDetectionService::start() {
 #if defined(CONFIG_EMBED_VOICE_DETECTION_ENABLE_MN) && CONFIG_EMBED_VOICE_DETECTION_ENABLE_MN
     // FST build in esp_mn_commands_update() overflows main-task stack
     // (StoreProhibited in RTC). Run once on a fat dedicated stack.
+    static bool s_mnExtStack = false;
     struct MnInitArg {
         VoiceDetectionService* self;
         srmodel_list_t*        models;
@@ -335,28 +353,32 @@ void VoiceDetectionService::start() {
             }
             if (!self->hasMultiNet_) {
                 ESP_LOGW(TAG,
-                         "MultiNet not available — command-word detection disabled");
+                         "MultiNet not available - command-word detection disabled");
             }
             xSemaphoreGive(a->done);
-            vTaskDelete(nullptr);
+            embed::heap::deleteSelf(s_mnExtStack);
         };
         TaskHandle_t mnTask = nullptr;
-        if (xTaskCreate(mnInitTask, "vd_mn_init", 32768, &mnArg, 5, &mnTask) !=
-            pdPASS) {
+        if (embed::heap::createPreferPsram(
+                mnInitTask, "vd_mn_init", 32768, &mnArg, 5, &mnTask,
+                &s_mnExtStack) != pdPASS) {
             ESP_LOGE(TAG, "MultiNet init task create failed");
             vSemaphoreDelete(mnArg.done);
         } else if (xSemaphoreTake(mnArg.done, pdMS_TO_TICKS(15000)) != pdTRUE) {
             ESP_LOGE(TAG, "MultiNet init timed out");
+            if (mnTask) {
+                embed::heap::deleteTask(mnTask, s_mnExtStack);
+            }
             vSemaphoreDelete(mnArg.done);
         } else {
             vSemaphoreDelete(mnArg.done);
         }
     }
 #else
-    ESP_LOGI(TAG, "MultiNet off — SessionManager uses VAD to start");
+    ESP_LOGI(TAG, "MultiNet off - SessionManager uses VAD to start");
 #endif
 
-    ESP_LOGI(TAG, "started — WakeNet=%s MultiNet=%s feed_chunk=%d ch=%d",
+    ESP_LOGI(TAG, "started - WakeNet=%s MultiNet=%s feed_chunk=%d ch=%d",
              hasWakeNet_ ? "ON" : "OFF",
              hasMultiNet_ ? "ON" : "OFF",
              feedChunkSize, feedNch);
@@ -371,12 +393,14 @@ void VoiceDetectionService::stop() {
     vTaskDelay(pdMS_TO_TICKS(200));
 
     if (feedTask_) {
-        vTaskDelete(feedTask_);
+        embed::heap::deleteTask(feedTask_, feedExtStack_);
         feedTask_ = nullptr;
+        feedExtStack_ = false;
     }
     if (fetchTask_) {
-        vTaskDelete(fetchTask_);
+        embed::heap::deleteTask(fetchTask_, fetchExtStack_);
         fetchTask_ = nullptr;
+        fetchExtStack_ = false;
     }
 
     if (afeData_ && afeHandle_) {
@@ -407,7 +431,7 @@ void VoiceDetectionService::onWifiConnected(
 {
     auto* self = static_cast<VoiceDetectionService*>(ctx);
     if (!self->running_) {
-        ESP_LOGI(TAG, "WiFi up — voice detection active");
+        ESP_LOGI(TAG, "WiFi up - voice detection active");
     }
 }
 
@@ -416,7 +440,7 @@ void VoiceDetectionService::onWifiDisconnected(
 {
     auto* self = static_cast<VoiceDetectionService*>(ctx);
     if (self->running_) {
-        ESP_LOGI(TAG, "WiFi down — voice detection continues (local only)");
+        ESP_LOGI(TAG, "WiFi down - voice detection continues (local only)");
     }
 }
 

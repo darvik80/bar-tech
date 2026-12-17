@@ -15,12 +15,12 @@ namespace embed::audio {
 //   uint8_t   flags
 //   uint8_t   reserved
 //
-// Device → server flags:
+// Device -> server flags:
 constexpr uint8_t kFlagStartOfSpeech  = 0x01;
 constexpr uint8_t kFlagEndOfSpeech    = 0x02;
 constexpr uint8_t kFlagMute           = 0x04;
 //
-// Server → device flags:
+// Server -> device flags:
 constexpr uint8_t kFlagStartOfResponse = 0x01;
 constexpr uint8_t kFlagEndOfResponse   = 0x02;
 constexpr uint8_t kFlagError           = 0x04;
@@ -41,9 +41,9 @@ using ResponseCallback = void(*)(const uint8_t* payload, size_t len,
 /// Low-level UDP audio transport for Cogitor voice sessions.
 ///
 /// Matches the Python simulator's udp_audio.UDPAudioTransport protocol:
-///   • open()   — create UDP socket, bind to ephemeral port
-///   • sendFrame() — pack 8-byte header + payload, sendto server
-///   • Receive task — recvfrom, validate session/seq, invoke callback
+///   • open()   - create UDP socket, bind to ephemeral port
+///   • sendFrame() - pack 8-byte header + payload, sendto server
+///   • Receive task - recvfrom, validate session/seq, invoke callback
 ///
 /// Thread-safe: sendFrame() can be called from any task. The receive
 /// callback fires on the receive task's context (core 0).
@@ -118,9 +118,10 @@ private:
 
     // Receive task
     void*       recvTask_    = nullptr;   ///< TaskHandle_t
+    bool        recvExtStack_ = false;
     volatile bool running_   = false;
 
-    // Receive buffer (heap-allocated in PSRAM to keep task stack small)
+    // Receive buffer (PSRAM when CONFIG_EMBED_PREFER_PSRAM + SPIRAM)
     static constexpr size_t kRxBufferSize = 2048;
     uint8_t*    rxBuffer_    = nullptr;
 

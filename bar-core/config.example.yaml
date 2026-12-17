@@ -30,6 +30,8 @@ audio:
 voice:
   phase: record
   recordings_dir: "data/recordings"
+  min_recording_ms: 1000   # skip shorter takes (record + full)
+  min_rms: 12.0            # full-phase: below = treat as silence
 
 stt:
   mode: local   # local | cloud

@@ -1,6 +1,7 @@
 #include "pwm_speaker.hpp"
 #include "wav_play.hpp"
 
+#include "embed/heap.hpp"
 #include "driver/ledc.h"
 #include "esp_err.h"
 #include "esp_heap_caps.h"
@@ -13,7 +14,7 @@
 
 namespace {
 
-constexpr char TAG[] = "PwmSpk";
+constexpr char TAG[] = "pwm.spk";
 
 constexpr ledc_mode_t      kMode    = LEDC_LOW_SPEED_MODE;
 constexpr ledc_timer_t     kTimer   = LEDC_TIMER_0;
@@ -158,9 +159,9 @@ bool PwmSpeaker::playWav(const uint8_t* data, size_t size) {
     if (bytesPerFrame == 0 || pcmLen < bytesPerFrame) return false;
     const size_t frames = pcmLen / bytesPerFrame;
 
-    // Decode to mono int16 (heap — short FX only).
+    // Decode to mono int16 (heap - short FX only).
     auto* mono = static_cast<int16_t*>(
-        heap_caps_malloc(frames * sizeof(int16_t), MALLOC_CAP_DEFAULT));
+        embed::heap::mallocPreferPsram(frames * sizeof(int16_t)));
     if (!mono) {
         ESP_LOGE(TAG, "wav: OOM %u frames", static_cast<unsigned>(frames));
         return false;
@@ -190,7 +191,7 @@ bool PwmSpeaker::playWav(const uint8_t* data, size_t size) {
              static_cast<unsigned>(sampleRate), bits, channels,
              static_cast<unsigned>(frames));
     const bool ok = playPcm16(mono, frames, static_cast<int>(sampleRate));
-    heap_caps_free(mono);
+    embed::heap::free(mono);
     return ok;
 }
 

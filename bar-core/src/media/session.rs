@@ -21,6 +21,8 @@ pub struct AudioSession {
     pub device_addr: Option<SocketAddr>,
     pub opus: OpusCodec,
     pub pcm_buffer: Vec<u8>,
+    /// Next WAV part index when mid-stream rotation is enabled.
+    pub wav_part: u32,
     pub speech_started: bool,
     pub speech_ended: bool,
     pub callback_called: bool,
@@ -41,6 +43,7 @@ impl AudioSession {
             device_addr: None,
             opus: OpusCodec::new()?,
             pcm_buffer: Vec::new(),
+            wav_part: 0,
             speech_started: false,
             speech_ended: false,
             callback_called: false,

@@ -2,6 +2,7 @@
 
 #include "audio_bus/audio_bus_service.hpp"
 #include "display/display_service.hpp"
+#include "embed/heap.hpp"
 #include "embed/registry.hpp"
 
 #include "driver/gpio.h"
@@ -19,7 +20,7 @@ std::atomic<bool>       g_needRestore{false};
 
 namespace {
 
-constexpr char TAG[] = "VolBtn";
+constexpr char TAG[] = "vol.btn";
 
 // LC-S3-WIFI-1.54TFT / embed-ai-assistant: active-low to GND, internal pull-up.
 constexpr gpio_num_t kVolUpGpio   = GPIO_NUM_40;
@@ -38,7 +39,7 @@ constexpr uint16_t rgb(uint8_t r, uint8_t g, uint8_t b) {
     return static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
 }
 
-// 5×7 digits, bit0 = LEFT column (LTR — same axis as PNG blit).
+// 5×7 digits, bit0 = LEFT column (LTR - same axis as PNG blit).
 constexpr uint8_t kDigit5x7[10][7] = {
     {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}, // 0
     {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E}, // 1
@@ -227,7 +228,7 @@ void paintVolumeStrip(embed::display::DisplayService* disp, int pct) {
     const uint16_t muted  = rgb(110, 118, 129);
 
     auto* buf = static_cast<uint16_t*>(
-        heap_caps_malloc(kW * kH * sizeof(uint16_t), MALLOC_CAP_8BIT));
+        embed::heap::mallocPreferPsram(kW * kH * sizeof(uint16_t)));
     if (!buf) {
         ESP_LOGE(TAG, "volume hud OOM");
         return;
@@ -238,7 +239,7 @@ void paintVolumeStrip(embed::display::DisplayService* disp, int pct) {
         for (int i = 0; i < kW * kH; ++i) {
             buf[i] = rgb(12, 14, 20);
         }
-        ESP_LOGW(TAG, "no soft FB — opaque volume strip");
+        ESP_LOGW(TAG, "no soft FB - opaque volume strip");
     }
 
     // Weak glass (~alpha 90/255), denser pad under digits.
@@ -274,7 +275,7 @@ void paintVolumeStrip(embed::display::DisplayService* disp, int pct) {
     }
 
     disp->drawRgb565(0, kY, kW, kH, buf);
-    heap_caps_free(buf);
+    embed::heap::free(buf);
 }
 
 void applyStep(int delta) {

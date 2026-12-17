@@ -47,4 +47,94 @@ menu "Bar-face app"
             Pulls esp-sr models (~7 MB). Only for the ai-assistant 16 MB layout.
             GC9A01 bench must leave this off. Default on for ai board (phase1 UDP record).
 
+    menu "Voice session timings"
+        depends on BAR_FACE_ENABLE_VOICE
+
+        config BAR_FACE_VAD_START_COOLDOWN_MS
+            int "Idle→session VAD cooldown (ms)"
+            default 3000
+            range 0 30000
+            help
+                After Idle, ignore VAD re-triggers for this long (cuts WAV spam).
+
+        config BAR_FACE_FORCE_CAPTURE_MS
+            int "Force mic uplink after session start (ms)"
+            default 3000
+            range 0 15000
+            help
+                Brief uplink window even if VAD already went silent (late RPC).
+                If no real speech in this window, session is abandoned (no EOS/WAV).
+
+        config BAR_FACE_MIN_SPEECH_MS_FOR_EOS
+            int "Min VAD speech before END_OF_SPEECH (ms)"
+            default 800
+            range 0 10000
+            help
+                Natural EOS only after this much cumulative speaking. Short noise
+                flaps do not close the take.
+
+        config BAR_FACE_SILENCE_BEFORE_EOS_MS
+            int "Silence before END_OF_SPEECH (ms)"
+            default 2000
+            range 300 15000
+            help
+                VAD must stay silent this long before EOS. Short dips while talking
+                must not close the uplink (bar-core rotates WAV files instead).
+
+        config BAR_FACE_EOS_FLUSH_MS
+            int "Wait after EOS before Idle (ms)"
+            default 100
+            range 20 2000
+            help
+                Give encode task time to UDP-send the EOS flag.
+
+        config BAR_FACE_TRAILING_FRAMES
+            int "Opus frames after VAD end before EOS"
+            default 5
+            range 1 30
+            help
+                Trailing PCM frames after committed silence (natural cutoff).
+
+        config BAR_FACE_EOS_GOES_IDLE
+            bool "EOS ends session (Idle), skip Playback"
+            default y
+            help
+                Record phase: after EOS go Idle (no TTS wait). Off = Playback path
+                for full STT/TTS later.
+
+        config BAR_FACE_SHORT_NOISE_ABANDON_MS
+            int "Abandon short-noise take after silence (ms)"
+            default 2000
+            range 500 30000
+            help
+                If speech never reached min-for-EOS, leave Recording after this
+                much silence (instead of waiting max record).
+
+        config BAR_FACE_WAIT_SESSION_SEC
+            int "Wait for session.control RPC (seconds)"
+            default 5
+            range 1 30
+
+        config BAR_FACE_FOLLOWUP_SILENCE_SEC
+            int "Follow-up listen silence → Idle (seconds)"
+            default 30
+            range 5 120
+
+        config BAR_FACE_PLAYBACK_TIMEOUT_SEC
+            int "Playback no-audio timeout (seconds)"
+            default 30
+            range 5 120
+
+        config BAR_FACE_PLAYBACK_GAP_SEC
+            int "Playback audio gap → Followup (seconds)"
+            default 5
+            range 1 60
+
+        config BAR_FACE_FOLLOWUP_TIMEOUT_SEC
+            int "Followup state timeout (seconds)"
+            default 30
+            range 5 120
+
+    endmenu
+
 endmenu

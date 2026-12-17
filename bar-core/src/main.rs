@@ -14,18 +14,17 @@ use api::{router, ApiState};
 use config::{AppConfig, VoicePhase};
 use dialog::{DialogEngine, PourExecutor};
 use llm::LlmClient;
-use media::{SpeechComplete, UdpServer};
+use media::{SpeechComplete, UdpServer, WavRotateConfig};
 use mqtt::{
     device_id_from_topic, product_id_from_topic, MqttEvent, MqttPlugin, SharedMqtt,
 };
 use pour::MqttPourExecutor;
 use rag::RagIndex;
 use storage::Database;
-use voice::{build_stt, build_tts, pcm16_to_wav, SttEngine, TtsEngine};
+use voice::{build_stt, build_tts, SttEngine, TtsEngine};
 use serde_json::json;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{error, info, warn};
 
 #[tokio::main]
@@ -65,7 +64,16 @@ async fn main() -> Result<()> {
     let (mqtt, mut mqtt_rx) = MqttPlugin::connect(cfg.mqtt.clone()).await?;
     let mqtt: SharedMqtt = Arc::new(mqtt);
 
-    let (udp, mut speech_rx) = UdpServer::bind(cfg.audio.clone()).await?;
+    let wav_rotate = if cfg.voice.phase == VoicePhase::Record {
+        let chunk_bytes = ((cfg.voice.wav_chunk_ms as f64) * 16000.0 * 2.0 / 1000.0) as usize;
+        WavRotateConfig {
+            dir: cfg.voice.recordings_dir.clone(),
+            chunk_bytes,
+        }
+    } else {
+        WavRotateConfig::default()
+    };
+    let (udp, mut speech_rx) = UdpServer::bind(cfg.audio.clone(), wav_rotate).await?;
     let udp = Arc::new(udp);
 
     let api_state = ApiState {
@@ -102,10 +110,11 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("create recordings dir {recordings_dir}"))?;
             let mqtt_s = mqtt.clone();
             let udp_s = udp.clone();
+            let voice_cfg = cfg.voice.clone();
             tokio::spawn(async move {
                 while let Some(speech) = speech_rx.recv().await {
                     if let Err(e) =
-                        process_speech_record(&mqtt_s, &udp_s, &recordings_dir, speech).await
+                        process_speech_record(&mqtt_s, &udp_s, &voice_cfg, speech).await
                     {
                         error!(error = %e, "record pipeline error");
                     }
@@ -124,10 +133,13 @@ async fn main() -> Result<()> {
             ));
             let mqtt_s = mqtt.clone();
             let udp_s = udp.clone();
+            let voice_cfg = cfg.voice.clone();
             tokio::spawn(async move {
                 while let Some(speech) = speech_rx.recv().await {
-                    if let Err(e) =
-                        process_speech_full(&mqtt_s, &udp_s, &dialog, &stt, &tts, speech).await
+                    if let Err(e) = process_speech_full(
+                        &mqtt_s, &udp_s, &dialog, &stt, &tts, &voice_cfg, speech,
+                    )
+                    .await
                     {
                         error!(error = %e, "speech pipeline error");
                     }
@@ -243,23 +255,38 @@ async fn start_voice_session(
 async fn process_speech_record(
     mqtt: &SharedMqtt,
     udp: &Arc<UdpServer>,
-    recordings_dir: &str,
+    voice: &crate::config::VoicePipelineConfig,
     speech: SpeechComplete,
 ) -> Result<()> {
     let device_id = speech.device_id.clone();
     let session_id = speech.session_id.clone();
     let ms = (speech.pcm.len() as f64 / (16000.0 * 2.0) * 1000.0) as u64;
+    let rms = rms_i16(&speech.pcm);
+    let min_bytes = ((voice.min_recording_ms as f64) * 16000.0 * 2.0 / 1000.0) as usize;
 
-    // Do NOT publish ui_state=thinking — face would leave listen for Playback.
-    let path = write_recording(recordings_dir, &device_id, &session_id, &speech.pcm)?;
-    info!(
-        %device_id,
-        session = %session_id,
-        path = %path.display(),
-        pcm_bytes = speech.pcm.len(),
-        duration_ms = ms,
-        "recorded utterance"
-    );
+    // WAV chunks are flushed live in the UDP path (wav_chunk_ms). Here we only
+    // log the final tail and close the session. Tiny flaps with no prior parts
+    // are skipped by the UDP writer when empty.
+    if speech.pcm.len() < min_bytes {
+        warn!(
+            %device_id,
+            session = %session_id,
+            pcm_bytes = speech.pcm.len(),
+            duration_ms = ms,
+            min_recording_ms = voice.min_recording_ms,
+            rms,
+            "EOS tail short (chunks may already be on disk)"
+        );
+    } else {
+        info!(
+            %device_id,
+            session = %session_id,
+            pcm_bytes = speech.pcm.len(),
+            duration_ms = ms,
+            rms,
+            "EOS - session closing"
+        );
+    }
 
     udp.remove_session_by_session_id(&session_id).await;
     mqtt.publish_attributes(
@@ -275,53 +302,19 @@ async fn process_speech_record(
     Ok(())
 }
 
-fn write_recording(
-    dir: &str,
-    device_id: &str,
-    session_id: &str,
-    pcm: &[u8],
-) -> Result<PathBuf> {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let safe_device: String = device_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let safe_sess: String = session_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let name = format!("{safe_device}_{safe_sess}_{ts}.wav");
-    let path = Path::new(dir).join(name);
-    let wav = pcm16_to_wav(pcm, 16000);
-    std::fs::write(&path, wav).with_context(|| format!("write {}", path.display()))?;
-    Ok(path)
-}
-
 async fn process_speech_full(
     mqtt: &SharedMqtt,
     udp: &Arc<UdpServer>,
     dialog: &Arc<DialogEngine>,
     stt: &Arc<dyn SttEngine>,
     tts: &Arc<dyn TtsEngine>,
+    voice: &crate::config::VoicePipelineConfig,
     speech: SpeechComplete,
 ) -> Result<()> {
     let device_id = speech.device_id.clone();
     let udp_session_id = speech.udp_session_id;
+    let voice_min_rms = voice.min_rms;
+    let min_pcm = ((voice.min_recording_ms as f64) * 16000.0 * 2.0 / 1000.0) as usize;
 
     let keepalive = {
         let udp = udp.clone();
@@ -340,10 +333,10 @@ async fn process_speech_full(
         )
         .await?;
 
-        let text = if speech.pcm.len() < 16000 {
+        let text = if speech.pcm.len() < min_pcm {
             String::new()
-        } else if rms_i16(&speech.pcm) < 100.0 {
-            warn!("audio too quiet");
+        } else if rms_i16(&speech.pcm) < voice_min_rms {
+            warn!(rms = rms_i16(&speech.pcm), min = voice_min_rms, "audio too quiet");
             String::new()
         } else {
             stt.transcribe(&speech.pcm).await.unwrap_or_default()

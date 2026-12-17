@@ -11,10 +11,11 @@ set(_BF_BOARD_DEFAULTS "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.defaults.${BAR_FACE_
 if(NOT EXISTS "${_BF_BOARD_DEFAULTS}")
     message(FATAL_ERROR "Unknown BAR_FACE_BOARD='${BAR_FACE_BOARD}' (need ai or gc9a01)")
 endif()
-set(SDKCONFIG_DEFAULTS
-    "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.defaults"
-    "${_BF_BOARD_DEFAULTS}"
-)
+set(_LOG_DEFAULTS "${CMAKE_CURRENT_LIST_DIR}/../../tools/sdkconfig.logging.defaults")
+set(SDKCONFIG_DEFAULTS "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.defaults" "${_BF_BOARD_DEFAULTS}")
+if(EXISTS "${_LOG_DEFAULTS}")
+    list(INSERT SDKCONFIG_DEFAULTS 0 "${_LOG_DEFAULTS}")
+endif()
 message(STATUS "bar-face board=${BAR_FACE_BOARD} defaults=${SDKCONFIG_DEFAULTS}")
 
 # Local embed-dev monorepo: framework components + vendored third_party + netbridge.

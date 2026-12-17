@@ -1,5 +1,6 @@
 #include "udp_audio/udp_audio_transport.hpp"
 
+#include "embed/heap.hpp"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
@@ -11,7 +12,7 @@
 #include <cstring>
 #include <sdkconfig.h>
 
-static constexpr char TAG[] = "UdpAudio";
+static constexpr char TAG[] = "udp";
 
 namespace embed::audio {
 
@@ -62,10 +63,9 @@ bool UdpAudioTransport::init() {
     tv.tv_usec = 0;
     setsockopt(sock_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-    // Allocate receive buffer in PSRAM (keeps task stack small)
     if (!rxBuffer_) {
         rxBuffer_ = static_cast<uint8_t*>(
-            heap_caps_calloc(1, kRxBufferSize, MALLOC_CAP_SPIRAM));
+            embed::heap::callocPreferPsram(1, kRxBufferSize));
         if (!rxBuffer_) {
             ESP_LOGE(TAG, "rx buffer alloc failed (%zu bytes)", kRxBufferSize);
             ::close(sock_);
@@ -182,10 +182,9 @@ uint16_t UdpAudioTransport::open(const char* serverIp, uint16_t port,
     bytesSent_       = 0;
     framesReceived_  = 0;
 
-    // Allocate rx buffer if not already done
     if (!rxBuffer_) {
         rxBuffer_ = static_cast<uint8_t*>(
-            heap_caps_calloc(1, kRxBufferSize, MALLOC_CAP_SPIRAM));
+            embed::heap::callocPreferPsram(1, kRxBufferSize));
         if (!rxBuffer_) {
             ESP_LOGE(TAG, "rx buffer alloc failed (%zu bytes)", kRxBufferSize);
             ::close(sock_);
@@ -209,20 +208,24 @@ uint16_t UdpAudioTransport::open(const char* serverIp, uint16_t port,
 void UdpAudioTransport::startReceive() {
     if (running_) return;
     if (sock_ < 0) {
-        ESP_LOGE(TAG, "cannot start receive — socket not open");
+        ESP_LOGE(TAG, "cannot start receive - socket not open");
         return;
     }
 
     running_ = true;
     constexpr int kStack = CONFIG_EMBED_UDP_AUDIO_RECV_TASK_STACK;
-    auto ret = xTaskCreate(receiveTaskEntry, "udp_audio_rx", kStack, this, 6,
-                reinterpret_cast<TaskHandle_t*>(&recvTask_));
+    auto ret = embed::heap::createPreferPsram(
+        receiveTaskEntry, "udp_audio_rx", kStack, this, 6,
+        reinterpret_cast<TaskHandle_t*>(&recvTask_),
+        &recvExtStack_);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "receive task create FAILED (stack=%d)", kStack);
         recvTask_ = nullptr;
+        recvExtStack_ = false;
         return;
     }
-    ESP_LOGI(TAG, "receive task started (stack=%d, handle=%p)", kStack, recvTask_);
+    ESP_LOGI(TAG, "receive task started (stack=%d prefer_psram=%d handle=%p)",
+             kStack, (int)recvExtStack_, recvTask_);
 }
 
 // ── stop ────────────────────────────────────────────────────────────────
@@ -233,8 +236,10 @@ void UdpAudioTransport::stop() {
     if (recvTask_) {
         // Give the task time to exit its loop
         vTaskDelay(pdMS_TO_TICKS(200));
-        vTaskDelete(static_cast<TaskHandle_t>(recvTask_));
+        embed::heap::deleteTask(
+            static_cast<TaskHandle_t>(recvTask_), recvExtStack_);
         recvTask_ = nullptr;
+        recvExtStack_ = false;
     }
 
     if (sock_ >= 0) {
@@ -245,9 +250,8 @@ void UdpAudioTransport::stop() {
         sock_ = -1;
     }
 
-    // Free receive buffer
     if (rxBuffer_) {
-        heap_caps_free(rxBuffer_);
+        embed::heap::free(rxBuffer_);
         rxBuffer_ = nullptr;
     }
 
@@ -258,7 +262,7 @@ void UdpAudioTransport::stop() {
 
 void UdpAudioTransport::sendFrame(const uint8_t* payload, size_t len,
                                   uint8_t flags) {
-    if (sock_ < 0) return;
+    if (sock_ < 0 || sessionId_ == 0) return;
 
     // Build packet: header + payload
     const size_t pktLen = kHeaderSize + len;
@@ -352,7 +356,7 @@ void UdpAudioTransport::receiveLoop() {
                     ESP_LOGD(TAG, "rx timeout #%u (sock=%d running=%d)",
                              rxTimeouts, sock_, (int)running_);
                 }
-                continue; // timeout — check running_
+                continue; // timeout - check running_
             }
             if (running_) {
                 ESP_LOGE(TAG, "recvfrom error: errno %d", errno);
@@ -383,10 +387,10 @@ void UdpAudioTransport::receiveLoop() {
             continue;
         }
 
-        // START_OF_RESPONSE flag means a new TTS response — reset sequence
+        // START_OF_RESPONSE flag means a new TTS response - reset sequence
         // tracking so the first frame (seq=0) doesn't look out-of-order
         // relative to the previous response's last seq.
-        // Also reset on seq=0 even without the flag — some server implementations
+        // Also reset on seq=0 even without the flag - some server implementations
         // send an empty initial frame before the flagged start frame.
         if ((flags & kFlagStartOfResponse) || seq == 0) {
             recvExpectedSeq_  = seq;
@@ -394,7 +398,7 @@ void UdpAudioTransport::receiveLoop() {
             outOfOrderCount_  = 0;
         }
 
-        // Track sequence (log warnings but never drop — audio is best-effort)
+        // Track sequence (log warnings but never drop - audio is best-effort)
         validateRecvSeq(seq);
 
         framesReceived_++;
@@ -414,7 +418,7 @@ void UdpAudioTransport::receiveLoop() {
 
 bool UdpAudioTransport::validateRecvSeq(uint16_t seq) {
     if (recvLastSeq_ < 0) {
-        // First packet — initialize from its seq
+        // First packet - initialize from its seq
         recvExpectedSeq_ = seq;
         recvLastSeq_     = seq;
         return true;
@@ -422,10 +426,10 @@ bool UdpAudioTransport::validateRecvSeq(uint16_t seq) {
     if (seq < recvExpectedSeq_) {
         outOfOrderCount_++;
         if (outOfOrderCount_ <= 3) {
-            ESP_LOGW(TAG, "out-of-order: seq=%u expected=%u (count=%u) — accepting",
+            ESP_LOGW(TAG, "out-of-order: seq=%u expected=%u (count=%u) - accepting",
                      seq, recvExpectedSeq_, outOfOrderCount_);
         }
-        // Accept anyway — late audio is better than missing audio
+        // Accept anyway - late audio is better than missing audio
         recvLastSeq_ = seq;
         return true;
     }

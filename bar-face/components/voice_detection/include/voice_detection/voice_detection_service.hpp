@@ -28,8 +28,8 @@ static_assert(embed::Message<VoiceActivityEvent>);
 
 // ── Service ─────────────────────────────────────────────────────────────
 
-/// Direct callback for raw PCM audio frames read from the microphone.
-/// Fires in the feed task context (core 1) after each audioBus->record() call.
+/// Callback for AFE-processed PCM (NS) after each fetch.
+/// Fires in the fetch task context (core 0).
 /// @param samples  pointer to PCM 16-bit mono samples
 /// @param count    number of samples (not bytes)
 /// @param ctx      user context pointer
@@ -39,12 +39,12 @@ using AudioFrameCallback = void(*)(const int16_t* samples, size_t count,
 /// Audio front-end + voice detection via esp-sr.
 ///
 /// Owns the full voice pipeline:
-///   • **feed**  – reads audio from AudioBusService (mic), pushes into AFE + MultiNet
-///   • **fetch** – pulls AFE results, emits VAD / WakeNet events
+///   • **feed**  - reads audio from AudioBusService (mic), pushes into AFE + MultiNet
+///   • **fetch** - pulls AFE results, emits VAD / WakeNet events
 ///
 /// Wake word detection uses two engines:
-///   • WakeNet (via AFE) — pre-built models (Hi Jason, Alexa, …)
-///   • MultiNet (command-word recognizer) — configurable commands
+///   • WakeNet (via AFE) - pre-built models (Hi Jason, Alexa, …)
+///   • MultiNet (command-word recognizer) - configurable commands
 class VoiceDetectionService : public embed::Service {
 public:
     VoiceDetectionService() = default;
@@ -58,15 +58,14 @@ public:
     /// VAD state changed.
     Signal<VoiceActivityEvent>  onVoiceActivity;
 
-    /// Register a callback that fires for every raw mic audio frame
-    /// read by the feed task. Multiple callbacks are supported (up to 4).
-    /// Pass nullptr to unregister; context is used to match the entry.
+    /// Register a callback for every AFE fetch PCM frame (noise-suppressed).
+    /// Multiple callbacks supported (up to 4). Pass nullptr to unregister.
     void setAudioFrameCallback(AudioFrameCallback cb, void* ctx);
 
-    /// Enable/disable voice processing (mic → AFE → callback + VAD events).
+    /// Enable/disable voice processing (mic -> AFE -> callback + VAD events).
     /// When disabled, feed task still reads I2S (to keep mic hardware happy)
     /// but does NOT call the audio frame callback or emit VAD events.
-    /// This prevents speaker → mic feedback during TTS playback.
+    /// This prevents speaker -> mic feedback during TTS playback.
     void EnableVoiceProcessing(bool enable);
 
     /// Enable/disable wake word detection independently.
@@ -85,12 +84,14 @@ private:
     static void onWifiDisconnected(const WifiDisconnected& msg, void* ctx);
 
     // ── state ──
-    /// Opaque AFE types — forward-declared to keep esp-sr out of the header.
+    /// Opaque AFE types - forward-declared to keep esp-sr out of the header.
     const void* afeHandle_ = nullptr;   ///< esp_afe_sr_iface_t*
     void*       afeData_   = nullptr;   ///< esp_afe_sr_data_t*
 
     TaskHandle_t feedTask_  = nullptr;
     TaskHandle_t fetchTask_ = nullptr;
+    bool         feedExtStack_  = false;
+    bool         fetchExtStack_ = false;
 
     volatile bool running_       = false;
     bool          hasWakeNet_    = false;

@@ -11,5 +11,5 @@ void showVolumeUi(uint8_t dacVolume);
 /// True while volume overlay should pause the face slideshow.
 bool volumeUiBlocking();
 
-/// Once true after overlay ends — caller should redraw current face.
+/// Once true after overlay ends - caller should redraw current face.
 bool volumeUiTakeRestore();

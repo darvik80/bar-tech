@@ -4,7 +4,7 @@
 #include <cstdint>
 
 /// Tiny LEDC PWM “DAC” for a passive speaker on one GPIO.
-/// Not for ES8311 / I2S — phase1 sound FX only.
+/// Not for ES8311 / I2S - phase1 sound FX only.
 class PwmSpeaker {
 public:
     /// Configure LEDC on gpio (default GPIO13). Returns false on LEDC error.

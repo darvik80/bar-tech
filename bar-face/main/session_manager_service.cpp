@@ -14,7 +14,7 @@
 #include <new>
 #include <variant>
 
-static constexpr char TAG[] = "Session";
+static constexpr char TAG[] = "session";
 
 // ── MQTT attribute JSON keys ──────────────────────────────────────────
 static constexpr char kKeySessionStatus[] = "session_status";
@@ -48,24 +48,24 @@ struct EncodeFrameMsg {
     uint8_t  flags;
 };
 
-// ── onStateChanged — display updates via display task ──────────────────
+// ── onStateChanged - display updates via display task ──────────────────
 
 void SessionManagerService::onStateChanged(const embed::TransitionTo<SWaitSession>&) {
-    ESP_LOGI(TAG, "state: → WaitSession (waiting for RPC cogitor.session.control, timeout 5s)");
+    ESP_LOGI(TAG, "state: -> WaitSession (waiting for RPC cogitor.session.control, timeout 5s)");
     waitTicks_ = 0;
     requestDisplayAsset(kFaceListen);
 }
 
 void SessionManagerService::onStateChanged(const embed::TransitionTo<SRecording>&) {
     // followUpRecording_ is set explicitly by the code paths that trigger
-    // the Playback→Recording transition (EvtResumeListening handler below).
-    // Do NOT detect it here from sessionId_/udpSessionId_ — those are set
+    // the Playback->Recording transition (EvtResumeListening handler below).
+    // Do NOT detect it here from sessionId_/udpSessionId_ - those are set
     // by handleSessionStart() BEFORE the state transition, so the first
     // session would also look like follow-up.
 
     // Reset ALL recording state BEFORE any branching.
     // tick() runs on esp_timer task (core 0) and reads these variables
-    // concurrently — they must be reset before the state is visible as SRecording.
+    // concurrently - they must be reset before the state is visible as SRecording.
     // recordingSessionToken_ is incremented FIRST so that any in-flight tick()
     // that reads the new state but old token will be detected as stale.
     recordingSessionToken_++;
@@ -76,6 +76,9 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SRecording>
     wasSpeaking_       = false;
     trailingFrames_    = 0;
     forceCaptureTicks_ = 0;
+    hadRealSpeech_     = false;
+    speechTicks_       = 0;
+    eosFlushWait_      = 0;
     micAccumLen_       = 0;
 
     // Re-enable voice processing (was disabled during Playback for speaker isolation)
@@ -84,7 +87,7 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SRecording>
         voice_->EnableWakeWordDetection(false);  // no wake word during active session
     }
 
-    // Drain stale playback queue — late TTS frames from previous response
+    // Drain stale playback queue - late TTS frames from previous response
     // may still arrive via UDP. If not drained, they block goIdle() in the
     // safety timeout (playback task is stopped, nobody consumes the queue).
     if (playPendQ_ && playFreeQ_) {
@@ -103,12 +106,12 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SRecording>
         // Follow-up: playback task already stopped (drained queue in playbackLoop).
         // Reset flag to ensure clean state.
         playbackRunning_ = false;
-        ESP_LOGI(TAG, "state: → Recording (follow-up listening, 30s window)");
+        ESP_LOGI(TAG, "state: -> Recording (follow-up listening, 30s window)");
     } else {
-        ESP_LOGI(TAG, "state: → Recording");
+        ESP_LOGI(TAG, "state: -> Recording");
         micFramesQueued_ = 0;
         micFramesSent_   = 0;
-        // VAD may already be silent (or still stuck high) after WaitSession —
+        // VAD may already be silent (or still stuck high) after WaitSession -
         // arm forced capture. Sync wasSpeaking_ so we do NOT treat entry as a
         // rising edge (that used to clear forceCaptureTicks_ immediately).
         forceCaptureTicks_ = kForceCaptureTicks;
@@ -131,7 +134,7 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SRecording>
 }
 
 void SessionManagerService::onStateChanged(const embed::TransitionTo<SPlayback>&) {
-    // Reset ALL playback state FIRST — tick() reads these concurrently on esp_timer task.
+    // Reset ALL playback state FIRST - tick() reads these concurrently on esp_timer task.
     playbackTicks_       = 0;
     responseFrames_      = 0;
     responseAudioStarted_ = false;
@@ -146,11 +149,11 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SPlayback>&
     ringBufDrops_        = 0;
     ringBufWrites_       = 0;
 
-    ESP_LOGI(TAG, "state: → Playback (encode stats: queued=%u sent=%u playQ=%p)",
+    ESP_LOGI(TAG, "state: -> Playback (encode stats: queued=%u sent=%u playQ=%p)",
              micFramesQueued_, micFramesSent_, playPendQ_);
 
     // Disable voice processing during TTS playback (xiaozhi-style).
-    // Prevents speaker → mic feedback from triggering false VAD/speech detection.
+    // Prevents speaker -> mic feedback from triggering false VAD/speech detection.
     // Feed task keeps reading I2S (hardware stays happy) but no audio callback or VAD events.
     // Wake word detection is also gated by voiceProcessingEnabled_ in fetch task,
     // so no need to enable it separately here.
@@ -158,7 +161,7 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SPlayback>&
         voice_->EnableVoiceProcessing(false);
     }
 
-    // Drain leftover encode queue — stop sending mic frames immediately.
+    // Drain leftover encode queue - stop sending mic frames immediately.
     // The encode task may have queued frames from before the state transition;
     // returning them to the free pool prevents stale audio from reaching the server.
     if (encodePendQ_) {
@@ -175,7 +178,7 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SPlayback>&
     micAccumLen_ = 0;  // discard partial accumulation
 
     // Drain leftover data from PREVIOUS session's playback queue
-    // (goIdle() no longer drains — playback task finishes frames naturally)
+    // (goIdle() no longer drains - playback task finishes frames naturally)
     if (playPendQ_ && playFreeQ_) {
         uint8_t* item;
         uint32_t drained = 0;
@@ -192,18 +195,18 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SPlayback>&
 }
 
 void SessionManagerService::onStateChanged(const embed::TransitionTo<SFollowup>&) {
-    ESP_LOGI(TAG, "state: → Followup (decode stats: decoded=%u errors=%u played=%u play_errors=%u ring_drops=%u)",
+    ESP_LOGI(TAG, "state: -> Followup (decode stats: decoded=%u errors=%u played=%u play_errors=%u ring_drops=%u)",
              decodeCount_, decodeErrors_, playCount_, playErrors_, ringBufDrops_);
     followupTicks_ = 0;
     // NOTE: Do NOT set playbackRunning_ = false here!
     // The playback task may still have frames in the queue. Let it finish
-    // naturally — it will fire EvtResumeListening to return to Recording.
-    // Stay on listen — waiting for next utterance, not session end.
+    // naturally - it will fire EvtResumeListening to return to Recording.
+    // Stay on listen - waiting for next utterance, not session end.
     requestDisplayAsset(kFaceListen);
 }
 
 void SessionManagerService::onStateChanged(const embed::TransitionTo<SIdle>&) {
-    ESP_LOGI(TAG, "state: → Idle (decode=%u errors=%u played=%u play_err=%u ring_writes=%u ring_drops=%u rx_frames=%u)",
+    ESP_LOGI(TAG, "state: -> Idle (decode=%u errors=%u played=%u play_err=%u ring_writes=%u ring_drops=%u rx_frames=%u)",
              decodeCount_, decodeErrors_, playCount_, playErrors_, ringBufWrites_, ringBufDrops_, responseFrames_);
     playbackRunning_ = false;  // ensure playback task goes idle
     followUpRecording_ = false;
@@ -218,7 +221,7 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SIdle>&) {
 }
 
 void SessionManagerService::onStateChanged(const embed::Nothing&) {
-    // No transition — nothing to do
+    // No transition - nothing to do
 }
 
 // ── start / stop ───────────────────────────────────────────────────────
@@ -231,9 +234,9 @@ void SessionManagerService::start() {
     audioBus_ = reg.getService<AudioBusService>();
 
     if (!iot_) {
-        ESP_LOGE(TAG, "IotService not found — session manager disabled");
+        ESP_LOGE(TAG, "IotService not found - session manager disabled");
         // No sessions, but the display must still show the idle face.
-        // start() runs in the main task — an ordinary FreeRTOS task, so a
+        // start() runs in the main task - an ordinary FreeRTOS task, so a
         // direct (synchronous) draw is safe here; the sess_display task
         // below is never created in this path.
         if (display_) {
@@ -242,14 +245,14 @@ void SessionManagerService::start() {
         return;
     }
     if (!voice_) {
-        ESP_LOGE(TAG, "VoiceDetectionService not found — session manager disabled");
+        ESP_LOGE(TAG, "VoiceDetectionService not found - session manager disabled");
         if (display_) {
             display_->showAsset(kFaceIdle);
         }
         return;
     }
 
-    // Connect signals — VAD starts sessions; WakeNet left off (phrase not needed).
+    // Connect signals - VAD starts sessions; WakeNet left off (phrase not needed).
     wakeWordSlot_.connect(voice_->onWakeWord);
     voiceActivitySlot_.connect(voice_->onVoiceActivity);
     attrUpdateSlot_.connect(iot_->onAttributeUpdate);
@@ -263,7 +266,7 @@ void SessionManagerService::start() {
 
     iot_->rpc().add("bar.pour",
                     &SessionManagerService::onPourRpc, this,
-                    "Pour stub (phase 1 — no hardware)");
+                    "Pour stub (phase 1 - no hardware)");
     ESP_LOGI(TAG, "listening for RPC bar.pour (stub)");
 
     // Register UDP response callback
@@ -279,13 +282,13 @@ void SessionManagerService::start() {
 
     // Initialize OPUS codec (16 kHz mono, VOIP profile)
     if (!opus_.init()) {
-        ESP_LOGE(TAG, "OPUS codec init failed — audio streaming disabled");
+        ESP_LOGE(TAG, "OPUS codec init failed - audio streaming disabled");
         return;
     }
     ESP_LOGI(TAG, "heap after OPUS init: %u bytes free",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 
-    // Playback queue + buffer pool (replaces ring buffer — FreeRTOS queues
+    // Playback queue + buffer pool (replaces ring buffer - FreeRTOS queues
     // are reliable across cores, unlike ring buffers in PSRAM).
     playPool_ = static_cast<uint8_t*>(
         heap_caps_calloc(kPlayPoolSize * kPlayBufSize, 1, MALLOC_CAP_SPIRAM));
@@ -344,7 +347,7 @@ void SessionManagerService::start() {
     ESP_LOGI(TAG, "heap after playback queue: %u bytes free",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 
-    // Display task — SPI transfers require task context (not timer callback)
+    // Display task - SPI transfers require task context (not timer callback)
     displayTaskRunning_ = true;
     xTaskCreate(displayTaskEntry, "sess_display",
                 4096, this, 3, &displayTask_);
@@ -352,7 +355,7 @@ void SessionManagerService::start() {
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 
     // Create separate encode and playback tasks at boot.
-    // OpusCodec has separate encoder_/decoder_ — safe to call from different tasks.
+    // OpusCodec has separate encoder_/decoder_ - safe to call from different tasks.
     // This prevents decode starvation when encode queue is busy.
     startEncodeTask();
     startPlaybackTask();
@@ -361,7 +364,7 @@ void SessionManagerService::start() {
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     requestDisplayAsset(kFaceIdle);
 
-    ESP_LOGI(TAG, "started — Idle");
+    ESP_LOGI(TAG, "started - Idle");
 }
 
 void SessionManagerService::stop() {
@@ -379,7 +382,7 @@ void SessionManagerService::stop() {
         displayTask_ = nullptr;
     }
 
-    // Stop playback task FIRST (before draining — task might still be reading)
+    // Stop playback task FIRST (before draining - task might still be reading)
     playbackRunning_ = false;
     stopPlaybackTask();
     stopEncodeTask();
@@ -432,7 +435,7 @@ void SessionManagerService::onVoiceActivity(const VoiceActivityEvent& msg, void*
     if (!self) return;
     const bool speaking = (msg.vadState == 1);
     self->isSpeaking_ = speaking;
-    // Phase1: no wake word — VAD speech while Idle opens the session.
+    // Phase1: no wake word - VAD speech while Idle opens the session.
     if (speaking) {
         self->maybeStartFromVad();
     }
@@ -541,7 +544,7 @@ void SessionManagerService::requestSessionFromIdle(const char* reason) {
     }
     sessionRequestPending_ = true;
 
-    ESP_LOGI(TAG, "=== SPEECH trigger (%s) — request session ===",
+    ESP_LOGI(TAG, "=== SPEECH trigger (%s) - request session ===",
              reason ? reason : "?");
 
     // Same MQTT event bar-core already handles as session start.
@@ -553,14 +556,14 @@ void SessionManagerService::requestSessionFromIdle(const char* reason) {
                  reason ? reason : "speech");
         const int msgId = iot_->publishEvents(json);
         if (msgId < 0) {
-            ESP_LOGE(TAG, "wake_word event NOT published (MQTT down?) — session will not start");
+            ESP_LOGE(TAG, "wake_word event NOT published (MQTT down?) - session will not start");
             sessionRequestPending_ = false;
             return;
         }
         ESP_LOGI(TAG, "wake_word event published (msgId=%d reason=%s)", msgId,
                  reason ? reason : "?");
     } else {
-        ESP_LOGE(TAG, "no IotService — session impossible");
+        ESP_LOGE(TAG, "no IotService - session impossible");
         sessionRequestPending_ = false;
         return;
     }
@@ -596,9 +599,9 @@ void SessionManagerService::handleSessionStart(
 
     // Activate playback (codec task checks this flag before decoding)
     playbackRunning_ = true;
-    followUpRecording_ = false;  // new session — not a follow-up
+    followUpRecording_ = false;  // new session - not a follow-up
 
-    // Codec task already running at boot — just drain leftover encode frames
+    // Codec task already running at boot - just drain leftover encode frames
     {
         EncodeFrameMsg drain;
         while (xQueueReceive(encodePendQ_, &drain, 0) == pdTRUE) {
@@ -651,12 +654,12 @@ void SessionManagerService::handleAttrUpdate(const char* json) {
         const char* state = uiState->valuestring;
         ESP_LOGI(TAG, "ui_state: %s", state);
 
-        // "thinking"/"speaking" → transition to Playback
-        // This works for both initial Recording and follow-up Recording —
+        // "thinking"/"speaking" -> transition to Playback
+        // This works for both initial Recording and follow-up Recording -
         // the server signals it's generating a response, so we must play it.
         if (strcmp(state, kUiStateThinking) == 0 || strcmp(state, kUiStateSpeaking) == 0) {
             this->handle(EvtUiThinking{});
-            // Server signals it's generating/speaking — reset audio gap timer
+            // Server signals it's generating/speaking - reset audio gap timer
             // so playback timeout doesn't fire before audio arrives.
             if (strcmp(state, kUiStateSpeaking) == 0) {
                 responseAudioStarted_ = true;
@@ -664,7 +667,7 @@ void SessionManagerService::handleAttrUpdate(const char* json) {
             }
         } else if (strcmp(state, kUiStateIdle) == 0) {
             // ui_state=idle from server means it's done generating.
-            // Do NOT transition to Followup here — the server sends idle
+            // Do NOT transition to Followup here - the server sends idle
             // before all UDP audio frames have arrived. Transition happens
             // when the playback queue actually drains (EvtResumeListening
             // from playback task) or END_OF_RESPONSE flag is received.
@@ -681,7 +684,7 @@ void SessionManagerService::handleAttrUpdate(const char* json) {
     cJSON* sessId = cJSON_GetObjectItem(root, kKeySessionId);
     if (sessId && cJSON_IsString(sessId)) {
         if (strcmp(sessionId_, sessId->valuestring) != 0) {
-            ESP_LOGI(TAG, "session_id updated: %s → %s",
+            ESP_LOGI(TAG, "session_id updated: %s -> %s",
                      sessionId_, sessId->valuestring);
             strncpy(sessionId_, sessId->valuestring, sizeof(sessionId_) - 1);
             sessionId_[sizeof(sessionId_) - 1] = '\0';
@@ -692,7 +695,7 @@ void SessionManagerService::handleAttrUpdate(const char* json) {
 }
 
 void SessionManagerService::goIdle(bool force) {
-    // Drain encode queue — return all pending buffers to free pool
+    // Drain encode queue - return all pending buffers to free pool
     if (encodePendQ_) {
         EncodeFrameMsg msg;
         while (xQueueReceive(encodePendQ_, &msg, 0) == pdTRUE) {
@@ -708,15 +711,15 @@ void SessionManagerService::goIdle(bool force) {
     // If the playback task is still running (processing frames or about to
     // finish), let it complete naturally. It will fire EvtResumeListening
     // to transition to follow-up Recording when done.
-    // Check both queue depth AND playbackRunning_ — the task may be between
+    // Check both queue depth AND playbackRunning_ - the task may be between
     // frames (queue temporarily empty) but still active.
     if (!force && playbackRunning_) {
-        ESP_LOGI(TAG, "goIdle: playback task still running (%u frames queued) — deferring",
+        ESP_LOGI(TAG, "goIdle: playback task still running (%u frames queued) - deferring",
                  playPendQ_ ? (unsigned)uxQueueMessagesWaiting(playPendQ_) : 0);
         return;  // playback task will fire EvtResumeListening when done
     }
 
-    // Playback task is not running — drain any stale frames from the queue.
+    // Playback task is not running - drain any stale frames from the queue.
     // This prevents goIdle from being blocked by leftover frames when the
     // playback task has already stopped (e.g. late TTS frames during follow-up).
     if (playPendQ_ && playFreeQ_) {
@@ -787,7 +790,7 @@ void SessionManagerService::displayTaskLoop() {
     }
 }
 
-// ── Mic audio → UDP ────────────────────────────────────────────────────
+// ── Mic audio -> UDP ────────────────────────────────────────────────────
 
 void SessionManagerService::onMicAudioFrame(const int16_t* samples,
                                              size_t count, void* ctx) {
@@ -795,7 +798,7 @@ void SessionManagerService::onMicAudioFrame(const int16_t* samples,
     if (!self) return;
 
     // NOTE: This callback runs in the vd_feed task context (limited stack).
-    // NO OPUS encoding here — it would overflow the feed task stack.
+    // NO OPUS encoding here - it would overflow the feed task stack.
     // Pre-roll buffering disabled (heap too expensive).
 
     // Forward raw PCM to UDP when recording
@@ -807,32 +810,27 @@ void SessionManagerService::onMicAudioFrame(const int16_t* samples,
 
 void SessionManagerService::processMicFrame(const int16_t* samples,
                                              size_t count) {
-    // NOTE: runs in vd_feed task context — NO OPUS encoding here.
-    // VAD-gated sending: only encode and send when speech is detected.
-    // During silence, frames are dropped (no bandwidth wasted on silence).
-    // Voice processing is disabled during Playback (EnableVoiceProcessing(false))
-    // so no frames arrive here during TTS — no speaker→mic feedback possible.
-    // When we're in Recording, voice processing is ON and all frames are valid.
+    // NOTE: runs in vd_feed task context - NO OPUS encoding here.
+    // VAD-gated send. EOS is armed only after sustained silence (tick), not on
+    // every short VAD dip - otherwise continuous talk dies mid-utterance.
 
-    // Detect speech start (rising edge of isSpeaking_) — only after entry sync.
+    // Rising VAD edge: cancel pending EOS only. SOS is armed once on
+    // Recording entry - do not re-send on every VAD flap mid-take.
     if (isSpeaking_ && !wasSpeaking_) {
-        trailingFrames_ = 5;  // send a few frames after speech ends
-        forceCaptureTicks_ = 0;  // real speech — hand off to VAD trailing
-        uint8_t* buf = nullptr;
-        if (xQueueReceive(encodeFreeQ_, &buf, 0) == pdTRUE) {
-            memset(buf, 0, kUdpFrameBytes);
-            EncodeFrameMsg msg{buf, kFlagStartOfSpeech};
-            xQueueSendToBack(encodePendQ_, &msg, pdMS_TO_TICKS(5));
-            micFramesQueued_++;
-            ESP_LOGI(TAG, "START_OF_SPEECH sent");
-        }
+        forceCaptureTicks_ = 0;
+        trailingFrames_ = 0;
+    }
+    if (isSpeaking_) {
+        hadRealSpeech_ = true;
+        trailingFrames_ = 0;
     }
     wasSpeaking_ = isSpeaking_;
 
-    // forceCaptureTicks_ counts down in tick() @20ms — do not touch here.
-    const bool inForceWindow = forceCaptureTicks_ > 0;
+    if (endOfSpeechSent_) {
+        return;  // uplink done; wait for Idle
+    }
 
-    // Send while speaking, trailing after speech, or forced capture after VAD start.
+    const bool inForceWindow = forceCaptureTicks_ > 0;
     if (!isSpeaking_ && trailingFrames_ == 0 && !inForceWindow) {
         return;
     }
@@ -850,29 +848,25 @@ void SessionManagerService::processMicFrame(const int16_t* samples,
         bytesLeft    -= copy;
 
         if (micAccumLen_ >= kUdpFrameBytes) {
-            // Acquire a free pool buffer
             uint8_t* buf = nullptr;
             if (xQueueReceive(encodeFreeQ_, &buf, 0) != pdTRUE) {
-                // All buffers in use — encode task is behind, drop frame
                 micAccumLen_ = 0;
                 return;
             }
             memcpy(buf, micAccum_, kUdpFrameBytes);
             micAccumLen_ = 0;
 
-            // Determine flags — EOS only when a trailing countdown hits 0,
-            // never on bare silence (that used to kill force-capture on frame 1).
             uint8_t flags = 0;
             if (!isSpeaking_ && trailingFrames_ > 0) {
                 trailingFrames_--;
                 if (trailingFrames_ == 0 && !endOfSpeechSent_) {
                     flags |= kFlagEndOfSpeech;
                     endOfSpeechSent_ = true;
-                    ESP_LOGI(TAG, "END_OF_SPEECH sent");
+                    eosFlushWait_ = 0;
+                    ESP_LOGI(TAG, "END_OF_SPEECH sent (speech_ticks=%u)", speechTicks_);
                 }
             }
 
-            // Send buffer pointer + flags to encode task
             EncodeFrameMsg msg{buf, flags};
             xQueueSendToBack(encodePendQ_, &msg, pdMS_TO_TICKS(5));
             micFramesQueued_++;
@@ -890,7 +884,7 @@ void SessionManagerService::sendMicFrame(const uint8_t* payload, size_t len,
     udp_.sendFrame(payload, len, flags);
 }
 
-// ── UDP response → speaker ─────────────────────────────────────────────
+// ── UDP response -> speaker ─────────────────────────────────────────────
 
 void SessionManagerService::onResponseFrame(const uint8_t* payload,
                                              size_t len, uint8_t flags,
@@ -975,7 +969,7 @@ void SessionManagerService::tick() {
         waitTicks_++;
         constexpr uint32_t kWaitTimeout = 5 * 50;  // 5 seconds
         if (waitTicks_ >= kWaitTimeout) {
-            ESP_LOGW(TAG, "wait session timeout (5s) — no cogitor.session.control "
+            ESP_LOGW(TAG, "wait session timeout (5s) - no cogitor.session.control "
                           "(MQTT down or server did not react to wake_word)");
             goIdle();
         }
@@ -984,29 +978,29 @@ void SessionManagerService::tick() {
 
     // Recording: silence tracking + timeouts
     if (std::holds_alternative<SRecording*>(getCurrentState())) {
-        // Capture session token at entry — if onStateChanged() runs concurrently
+        // Capture session token at entry - if onStateChanged() runs concurrently
         // on another core and increments the token, we detect stale state and bail out.
         uint32_t token = recordingSessionToken_;
         recordingTicks_++;
 
         // Verify token hasn't changed (state machine transition on another core)
         if (recordingSessionToken_ != token) {
-            return;  // stale tick — new session started
+            return;  // stale tick - new session started
         }
-
-        constexpr uint32_t kForceEndTicks = 15 * 50;  // 15 seconds — safety limit
 
         // Periodic VAD status log (every 5 seconds)
         if (recordingTicks_ % 250 == 0) {
-            ESP_LOGI(TAG, "Recording tick=%u speaking=%d silence=%u endSent=%d followUp=%d",
-                     recordingTicks_, (int)isSpeaking_, silenceTicks_,
+            ESP_LOGI(TAG, "Recording tick=%u speaking=%d silence=%u speech=%u endSent=%d followUp=%d",
+                     recordingTicks_, (int)isSpeaking_, silenceTicks_, speechTicks_,
                      (int)endOfSpeechSent_, (int)followUpRecording_);
         }
 
         if (isSpeaking_) {
             lastSpeechTick_ = tickCount_;
             silenceTicks_ = 0;
-            endOfSpeechSent_ = false;  // reset — new speech can trigger END_OF_SPEECH again
+            speechTicks_++;
+            hadRealSpeech_ = true;
+            // Do NOT clear endOfSpeechSent_ - EOS already on the wire; commit.
         } else {
             silenceTicks_++;
         }
@@ -1016,83 +1010,57 @@ void SessionManagerService::tick() {
             forceCaptureTicks_--;
             if (forceCaptureTicks_ == 0 && !isSpeaking_ && !endOfSpeechSent_
                 && trailingFrames_ == 0) {
-                trailingFrames_ = 3;  // last packets carry EOS
-                ESP_LOGI(TAG, "force-capture window ended — arm EOS trailing");
+                if (!hadRealSpeech_) {
+                    ESP_LOGI(TAG, "force-capture ended, no speech - abandon (no WAV)");
+                    goIdle(true);
+                    return;
+                }
+                // Had speech but already silent - silence gate below will arm EOS.
             }
         }
 
-        // Follow-up recording: 30s of silence → Idle (user had their chance)
+        // Follow-up recording: silence -> Idle (user had their chance).
         if (followUpRecording_) {
-            constexpr uint32_t kFollowUpSilenceTicks = 30 * 50;  // 30 seconds
             if (silenceTicks_ >= kFollowUpSilenceTicks) {
-                ESP_LOGI(TAG, "follow-up listening timeout (30s silence) → Idle");
-                goIdle(true);  // force — no playback to wait for
+                ESP_LOGI(TAG, "follow-up listening timeout -> Idle");
+                goIdle(true);
             }
-            // SAFETY: same 15s max sending limit for follow-up
-            if (recordingTicks_ > 100 && recordingTicks_ >= kForceEndTicks && !endOfSpeechSent_) {
-                ESP_LOGW(TAG, "SAFETY: forcing END_OF_SPEECH in follow-up after %u ticks → Idle",
-                         recordingTicks_);
-                endOfSpeechSent_ = true;
-                {
-                    uint8_t* buf = nullptr;
-                    if (xQueueReceive(encodeFreeQ_, &buf, 0) == pdTRUE) {
-                        memset(buf, 0, kUdpFrameBytes);
-                        EncodeFrameMsg msg{buf, kFlagEndOfSpeech};
-                        xQueueSendToBack(encodePendQ_, &msg, pdMS_TO_TICKS(5));
-                    }
-                }
-                goIdle(true);  // force — bypass playback queue defer
-                return;
-            }
-            // If user speaks, silenceTicks_ resets → window extends naturally
             return;
         }
 
-        // Normal recording: max duration + end-of-speech detection
-        // Max recording duration
-        constexpr uint32_t kMaxRecordTicks = 30 * 50;  // 30 seconds
-        if (recordingTicks_ >= kMaxRecordTicks) {
-            ESP_LOGW(TAG, "max recording duration reached");
-            endOfSpeechSent_ = true;
-            // Send OPUS-encoded silence with END_OF_SPEECH flag
-            {
-                uint8_t* buf = nullptr;
-                if (xQueueReceive(encodeFreeQ_, &buf, 0) == pdTRUE) {
-                    memset(buf, 0, kUdpFrameBytes);
-                    EncodeFrameMsg msg{buf, kFlagEndOfSpeech};
-                    xQueueSendToBack(encodePendQ_, &msg, pdMS_TO_TICKS(5));
-                }
-            }
-            this->handle(EvtMaxDuration{});
+        // Short noise: never reached min speech - abandon after silence.
+        if (!endOfSpeechSent_ && hadRealSpeech_
+            && speechTicks_ < kMinSpeechTicksForEos
+            && silenceTicks_ >= kShortNoiseAbandonTicks
+            && forceCaptureTicks_ == 0) {
+            ESP_LOGI(TAG, "short noise abandon (speech=%u silence=%u)",
+                     speechTicks_, silenceTicks_);
+            goIdle(true);
             return;
         }
 
-        // SAFETY: if we've been sending for 15s without END_OF_SPEECH (VAD stuck
-        // or continuous noise), force it now to prevent server recording timeout.
-        // Guard: only check after recordingTicks_ > 100 (2 seconds) to prevent
-        // false triggers from stale values during cross-core race conditions.
-        if (recordingTicks_ > 100 && recordingTicks_ >= kForceEndTicks && !endOfSpeechSent_) {
-            ESP_LOGW(TAG, "SAFETY: forcing END_OF_SPEECH after %u ticks (VAD stuck?)",
-                     recordingTicks_);
-            endOfSpeechSent_ = true;
-            {
-                uint8_t* buf = nullptr;
-                if (xQueueReceive(encodeFreeQ_, &buf, 0) == pdTRUE) {
-                    memset(buf, 0, kUdpFrameBytes);
-                    EncodeFrameMsg msg{buf, kFlagEndOfSpeech};
-                    xQueueSendToBack(encodePendQ_, &msg, pdMS_TO_TICKS(5));
-                }
-            }
-            this->handle(EvtSilenceTimeout{});
-            return;
+        // Arm trailing EOS only after sustained silence + enough speech.
+        if (!endOfSpeechSent_ && trailingFrames_ == 0
+            && hadRealSpeech_ && speechTicks_ >= kMinSpeechTicksForEos
+            && silenceTicks_ >= kSilenceBeforeEosTicks
+            && forceCaptureTicks_ == 0) {
+            trailingFrames_ = kTrailingFrames;
+            ESP_LOGI(TAG, "silence %u ticks - arm EOS trailing (%u frames)",
+                     silenceTicks_, kTrailingFrames);
         }
 
-        // End of speech: processMicFrame already sent END_OF_SPEECH via VAD gating.
-        // Transition to Playback once the flag was sent (no need to wait for 1.5s
-        // silence — VAD + trailing frames already provide a natural cutoff).
-        if (endOfSpeechSent_ && recordingTicks_ > 50) {
-            ESP_LOGI(TAG, "end of speech detected (VAD gated, silence=%u ticks)", silenceTicks_);
-            this->handle(EvtSilenceTimeout{});
+        // After EOS UDP flag: leave Recording (Idle for record phase).
+        if (endOfSpeechSent_) {
+            eosFlushWait_++;
+            if (eosFlushWait_ >= kEosFlushTicks) {
+                ESP_LOGI(TAG, "EOS flushed - stop uplink (speech=%u silence=%u)",
+                         speechTicks_, silenceTicks_);
+#if CONFIG_BAR_FACE_EOS_GOES_IDLE
+                goIdle(true);
+#else
+                this->handle(EvtSilenceTimeout{});
+#endif
+            }
         }
         return;
     }
@@ -1102,15 +1070,15 @@ void SessionManagerService::tick() {
         playbackTicks_++;
 
         if (!responseAudioStarted_) {
-            constexpr uint32_t kPlaybackTimeout = 30 * 50;  // 30 seconds — server needs time for STT + TTS
+            constexpr uint32_t kPlaybackTimeout = 30 * 50;  // 30 seconds - server needs time for STT + TTS
             if (playbackTicks_ >= kPlaybackTimeout) {
-                ESP_LOGW(TAG, "playback timeout — no response audio (30s)");
+                ESP_LOGW(TAG, "playback timeout - no response audio (30s)");
                 this->handle(EvtPlaybackTimeout{});
             }
         } else {
             constexpr uint32_t kGapTimeout = 5 * 50;  // 5 seconds
             if (tickCount_ - lastAudioTick_ >= kGapTimeout) {
-                ESP_LOGI(TAG, "playback gap timeout → Followup (5s)");
+                ESP_LOGI(TAG, "playback gap timeout -> Followup (5s)");
                 this->handle(EvtPlaybackGap{});
             }
         }
@@ -1122,7 +1090,7 @@ void SessionManagerService::tick() {
         followupTicks_++;
         constexpr uint32_t kFollowupTimeout = 30 * 50;  // 30 seconds
         if (followupTicks_ >= kFollowupTimeout) {
-            ESP_LOGI(TAG, "followup timeout → Idle");
+            ESP_LOGI(TAG, "followup timeout -> Idle");
             goIdle();
         }
         return;
@@ -1156,7 +1124,7 @@ void SessionManagerService::stopEncodeTask() {
 void SessionManagerService::encodeTaskEntry(void* arg) {
     auto* self = static_cast<SessionManagerService*>(arg);
     self->encodeLoop();
-    // NOTE: do NOT call vTaskDelete here — stopEncodeTask() is the single owner of deletion
+    // NOTE: do NOT call vTaskDelete here - stopEncodeTask() is the single owner of deletion
 }
 
 void SessionManagerService::encodeLoop() {
@@ -1193,7 +1161,7 @@ void SessionManagerService::startPlaybackTask() {
     if (playbackTask_) return;
     playbackRunning_ = false;  // idle until session starts
     auto ret = xTaskCreatePinnedToCore(playbackTaskEntry, "sess_playback", kPlaybackTaskStack,
-                                       this, 6, &playbackTask_, 0);  // core 0 — same as UDP rx, avoids cross-core ring buffer issues
+                                       this, 6, &playbackTask_, 0);  // core 0 - same as UDP rx, avoids cross-core ring buffer issues
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "playback task create FAILED (stack=%zu)", kPlaybackTaskStack);
         ESP_LOGE(TAG, "  free_internal=%u, largest_block=%u",
@@ -1215,7 +1183,7 @@ void SessionManagerService::stopPlaybackTask() {
 void SessionManagerService::playbackTaskEntry(void* arg) {
     auto* self = static_cast<SessionManagerService*>(arg);
     self->playbackLoop();
-    // NOTE: do NOT call vTaskDelete here — stopPlaybackTask() is the single owner of deletion
+    // NOTE: do NOT call vTaskDelete here - stopPlaybackTask() is the single owner of deletion
 }
 
 void SessionManagerService::playbackLoop() {
@@ -1234,7 +1202,7 @@ void SessionManagerService::playbackLoop() {
             }
 
             // Receive one frame from the playback queue (blocks up to 100ms).
-            // FreeRTOS queue is reliable across cores — unlike ring buffer in PSRAM.
+            // FreeRTOS queue is reliable across cores - unlike ring buffer in PSRAM.
             uint8_t* buf = nullptr;
             if (xQueueReceive(playPendQ_, &buf, pdMS_TO_TICKS(100)) == pdTRUE && buf) {
                 loopIterCount++;
@@ -1281,9 +1249,9 @@ void SessionManagerService::playbackLoop() {
                 xQueueSend(playFreeQ_, &buf, 0);
             } else {
                 emptyRecvCount++;
-                // Queue empty — check if we should stop
+                // Queue empty - check if we should stop
                 if (endOfResponseReceived_ || pendingStop_) {
-                    ESP_LOGI(TAG, "playback queue drained — all frames played (loops=%u empty=%u stop=%s)",
+                    ESP_LOGI(TAG, "playback queue drained - all frames played (loops=%u empty=%u stop=%s)",
                              loopIterCount, emptyRecvCount,
                              pendingStop_ ? "forced" : "natural");
                     endOfResponseReceived_ = false;
@@ -1297,7 +1265,7 @@ void SessionManagerService::playbackLoop() {
                 }
             }
         } else {
-            // No session active — idle until playback is activated
+            // No session active - idle until playback is activated
             wasRunning = false;
             vTaskDelay(pdMS_TO_TICKS(50));
         }

@@ -1,6 +1,7 @@
 #include "wav_play.hpp"
 
 #include "audio_bus/audio_bus_service.hpp"
+#include "embed/heap.hpp"
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -10,7 +11,7 @@
 
 namespace {
 
-constexpr char TAG[] = "WavPlay";
+constexpr char TAG[] = "wav";
 
 extern const uint8_t barmen_speak_wav_start[] asm("_binary_barmen_speak_wav_start");
 extern const uint8_t barmen_speak_wav_end[]   asm("_binary_barmen_speak_wav_end");
@@ -98,7 +99,7 @@ bool playWavOnBus(embed::audio::AudioBusService* bus, const uint8_t* data, size_
     const size_t srcFrames = pcmLen / bytesPerFrame;
 
     auto* mono = static_cast<int16_t*>(
-        heap_caps_malloc(srcFrames * sizeof(int16_t), MALLOC_CAP_DEFAULT));
+        embed::heap::mallocPreferPsram(srcFrames * sizeof(int16_t)));
     if (!mono) {
         ESP_LOGE(TAG, "OOM src frames=%u", static_cast<unsigned>(srcFrames));
         return false;
@@ -133,13 +134,13 @@ bool playWavOnBus(embed::audio::AudioBusService* bus, const uint8_t* data, size_
             (static_cast<uint64_t>(srcFrames) * static_cast<uint32_t>(dstRate)) /
             sampleRate);
         if (outN == 0) {
-            heap_caps_free(mono);
+            embed::heap::free(mono);
             return false;
         }
         resampled = static_cast<int16_t*>(
-            heap_caps_malloc(outN * sizeof(int16_t), MALLOC_CAP_DEFAULT));
+            embed::heap::mallocPreferPsram(outN * sizeof(int16_t)));
         if (!resampled) {
-            heap_caps_free(mono);
+            embed::heap::free(mono);
             ESP_LOGE(TAG, "OOM resample %u", static_cast<unsigned>(outN));
             return false;
         }
@@ -155,11 +156,11 @@ bool playWavOnBus(embed::audio::AudioBusService* bus, const uint8_t* data, size_
             resampled[i] = static_cast<int16_t>(v);
         }
         out = resampled;
-        heap_caps_free(mono);
+        embed::heap::free(mono);
         mono = nullptr;
     }
 
-    ESP_LOGI(TAG, "wav %lu Hz → bus %d Hz, frames=%u",
+    ESP_LOGI(TAG, "wav %lu Hz -> bus %d Hz, frames=%u",
              static_cast<unsigned long>(sampleRate), dstRate,
              static_cast<unsigned>(outN));
 
@@ -170,8 +171,8 @@ bool playWavOnBus(embed::audio::AudioBusService* bus, const uint8_t* data, size_
         ok = bus->play(out + i, n);
     }
 
-    if (resampled) heap_caps_free(resampled);
-    if (mono) heap_caps_free(mono);
+    if (resampled) embed::heap::free(resampled);
+    if (mono) embed::heap::free(mono);
     return ok;
 }
 

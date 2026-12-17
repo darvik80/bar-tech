@@ -10,11 +10,63 @@
 #include "udp_audio/udp_audio_transport.hpp"
 #include "opus_codec.hpp"
 
+#include "sdkconfig.h"
+
 #include <cstdint>
 #include <cstddef>
 #include <string_view>
 
+// Fallbacks if voice menu disabled / old sdkconfig without new symbols.
+#ifndef CONFIG_BAR_FACE_VAD_START_COOLDOWN_MS
+#define CONFIG_BAR_FACE_VAD_START_COOLDOWN_MS 3000
+#endif
+#ifndef CONFIG_BAR_FACE_FORCE_CAPTURE_MS
+#define CONFIG_BAR_FACE_FORCE_CAPTURE_MS 3000
+#endif
+#ifndef CONFIG_BAR_FACE_MIN_SPEECH_MS_FOR_EOS
+#define CONFIG_BAR_FACE_MIN_SPEECH_MS_FOR_EOS 800
+#endif
+#ifndef CONFIG_BAR_FACE_SILENCE_BEFORE_EOS_MS
+#define CONFIG_BAR_FACE_SILENCE_BEFORE_EOS_MS 2000
+#endif
+#ifndef CONFIG_BAR_FACE_EOS_FLUSH_MS
+#define CONFIG_BAR_FACE_EOS_FLUSH_MS 100
+#endif
+#ifndef CONFIG_BAR_FACE_TRAILING_FRAMES
+#define CONFIG_BAR_FACE_TRAILING_FRAMES 5
+#endif
+#ifndef CONFIG_BAR_FACE_SHORT_NOISE_ABANDON_MS
+#define CONFIG_BAR_FACE_SHORT_NOISE_ABANDON_MS 2000
+#endif
+#ifndef CONFIG_BAR_FACE_EOS_GOES_IDLE
+#define CONFIG_BAR_FACE_EOS_GOES_IDLE 1
+#endif
+#ifndef CONFIG_BAR_FACE_WAIT_SESSION_SEC
+#define CONFIG_BAR_FACE_WAIT_SESSION_SEC 5
+#endif
+#ifndef CONFIG_BAR_FACE_FOLLOWUP_SILENCE_SEC
+#define CONFIG_BAR_FACE_FOLLOWUP_SILENCE_SEC 30
+#endif
+#ifndef CONFIG_BAR_FACE_PLAYBACK_TIMEOUT_SEC
+#define CONFIG_BAR_FACE_PLAYBACK_TIMEOUT_SEC 30
+#endif
+#ifndef CONFIG_BAR_FACE_PLAYBACK_GAP_SEC
+#define CONFIG_BAR_FACE_PLAYBACK_GAP_SEC 5
+#endif
+#ifndef CONFIG_BAR_FACE_FOLLOWUP_TIMEOUT_SEC
+#define CONFIG_BAR_FACE_FOLLOWUP_TIMEOUT_SEC 30
+#endif
+
 namespace embed::audio {
+namespace detail {
+constexpr uint32_t kSessionTickMs = 20;
+constexpr uint32_t msToTicks(uint32_t ms) {
+    return (ms + kSessionTickMs - 1) / kSessionTickMs;
+}
+constexpr uint32_t secToTicks(uint32_t sec) {
+    return (sec * 1000) / kSessionTickMs;
+}
+} // namespace detail
 
 // ── Session events ─────────────────────────────────────────────────────
 
@@ -26,11 +78,10 @@ struct EvtUiIdle {};           // server sent ui_state=idle
 struct EvtSessionClosed {};
 struct EvtEndOfResponse {};
 struct EvtAudioResponseStarted {};
-struct EvtResumeListening {};   // playback drained → back to Recording for follow-up
+struct EvtResumeListening {};   // playback drained -> back to Recording for follow-up
 
 // Tick-driven timeout events
 struct EvtSilenceTimeout {};
-struct EvtMaxDuration {};
 struct EvtPlaybackTimeout {};
 struct EvtPlaybackGap {};
 
@@ -47,30 +98,29 @@ struct SWaitSession : embed::State<embed::On<EvtSessionStart, SRecording>,
                                    embed::On<EvtSessionStop, SIdle>> {};
 struct SRecording   : embed::State<embed::On<EvtUiThinking, SPlayback>,
                                    embed::On<EvtSilenceTimeout, SPlayback>,
-                                   embed::On<EvtMaxDuration, SPlayback>,
                                    embed::On<EvtSessionStop, SIdle>,
                                    embed::On<EvtSessionClosed, SIdle>> {};
 struct SPlayback    : embed::State<embed::On<EvtPlaybackTimeout, SFollowup>,
                                    embed::On<EvtPlaybackGap, SFollowup>,
                                    embed::On<EvtResumeListening, SRecording>,
-                                   embed::On<EvtUiThinking, SPlayback>,  // repeated thinking — stay in Playback
+                                   embed::On<EvtUiThinking, SPlayback>,  // repeated thinking - stay in Playback
                                    embed::On<EvtSessionStop, SIdle>,
                                    embed::On<EvtSessionClosed, SIdle>> {};
-struct SFollowup    : embed::State<embed::On<EvtUiThinking, SPlayback>,  // user spoke during follow-up → server responds
+struct SFollowup    : embed::State<embed::On<EvtUiThinking, SPlayback>,  // user spoke during follow-up -> server responds
                                    embed::On<EvtResumeListening, SRecording>,
                                    embed::On<EvtSessionStop, SIdle>> {};
 
 /// Session state machine for Cogitor voice conversation.
 ///
 /// Uses embed::StateMachine for state tracking.
-/// States: Idle → WaitSession → Recording → Playback → Followup → Idle
+/// States: Idle -> WaitSession -> Recording -> Playback -> Followup -> Idle
 ///
 /// Wires together:
-///   • VoiceDetectionService — wake word + VAD + raw mic audio
-///   • IotService            — MQTT events, RPC, attribute updates
-///   • UdpAudioTransport     — bidirectional audio streaming
-///   • AudioBusService       — speaker playback of response audio
-///   • DisplayService        — visual state feedback
+///   • VoiceDetectionService - wake word + VAD + raw mic audio
+///   • IotService            - MQTT events, RPC, attribute updates
+///   • UdpAudioTransport     - bidirectional audio streaming
+///   • AudioBusService       - speaker playback of response audio
+///   • DisplayService        - visual state feedback
 ///
 /// Mirrors the Python simulator's session.SessionManager.
 class SessionManagerService
@@ -120,7 +170,7 @@ private:
                                     const cogitor::iot::RpcParams& params,
                                     void* ctx);
 
-    /// Phase-1 pour stub — no GPIO; acknowledges tap/ml for dialog tools.
+    /// Phase-1 pour stub - no GPIO; acknowledges tap/ml for dialog tools.
     static void onPourRpc(cogitor::iot::IotService& iot,
                           std::string_view requestId,
                           const cogitor::iot::RpcParams& params,
@@ -143,7 +193,7 @@ private:
 
     void requestDisplayAsset(const char* asset);
 
-    // ── Mic audio → UDP forwarding ─────────────────────────────────────
+    // ── Mic audio -> UDP forwarding ─────────────────────────────────────
 
     void processMicFrame(const int16_t* samples, size_t count);
     void sendMicFrame(const uint8_t* payload, size_t len, uint8_t flags);
@@ -162,7 +212,7 @@ private:
 
     static constexpr size_t kEncodePoolSize    = 8;
     static constexpr size_t kEncodeTaskStack   = 28000;  // encode (SILK path) is stack-heavy
-    // Decode-only task — far lighter than encode (xiaozhi runs BOTH directions
+    // Decode-only task - far lighter than encode (xiaozhi runs BOTH directions
     // in one 24KB task). 16KB leaves headroom while fitting the largest
     // internal-RAM block alongside esp-sr (~19KB largest block at boot).
     static constexpr size_t kPlaybackTaskStack = 16384;
@@ -203,15 +253,45 @@ private:
     uint32_t silenceTicks_     = 0;
     bool     endOfSpeechSent_  = false;  ///< true once END_OF_SPEECH flag sent for current silence period
     bool     wasSpeaking_      = false;  ///< previous isSpeaking_ state for edge detection
-    uint8_t  trailingFrames_   = 0;      ///< frames to send after speech ends (natural cutoff)
-    bool     sessionRequestPending_ = false; ///< Idle→WaitSession request in flight
+    uint32_t trailingFrames_   = 0;      ///< frames to send after speech ends (natural cutoff)
+    /// After queueing EOS, wait N ticks before Recording->Playback so encode
+    /// task can UDP-send the flag (immediate transition used to drain it).
+    uint32_t eosFlushWait_     = 0;
+    // Tick period = 20 ms. Values from Kconfig (ms/sec) via detail::*.
+    static constexpr uint32_t kEosFlushTicks =
+        detail::msToTicks(CONFIG_BAR_FACE_EOS_FLUSH_MS);
+    bool     sessionRequestPending_ = false; ///< Idle->WaitSession request in flight
     uint32_t idleEnterTick_    = 0;      ///< tickCount_ when entered Idle (VAD cool-down)
-    static constexpr uint32_t kVadStartCooldownTicks = 50; // ~1s at 20ms tick
-    /// After VAD→WaitSession, speech may already be over — still uplink briefly.
+    static constexpr uint32_t kVadStartCooldownTicks =
+        detail::msToTicks(CONFIG_BAR_FACE_VAD_START_COOLDOWN_MS);
+    /// After VAD->WaitSession, speech may already be over - still uplink briefly.
     /// Decremented in tick() (20ms), not in mic callback.
     uint32_t forceCaptureTicks_ = 0;
-    static constexpr uint32_t kForceCaptureTicks = 150; // ~3s mic uplink @20ms tick
-    // NOTE: speaker→mic feedback prevention is now handled by
+    static constexpr uint32_t kForceCaptureTicks =
+        detail::msToTicks(CONFIG_BAR_FACE_FORCE_CAPTURE_MS);
+    /// True once VAD reported speech during this Recording (not just force window).
+    bool     hadRealSpeech_ = false;
+    /// Ticks spent with isSpeaking_ true this take - gate short noise EOS.
+    uint32_t speechTicks_ = 0;
+    static constexpr uint32_t kMinSpeechTicksForEos =
+        detail::msToTicks(CONFIG_BAR_FACE_MIN_SPEECH_MS_FOR_EOS);
+    static constexpr uint32_t kSilenceBeforeEosTicks =
+        detail::msToTicks(CONFIG_BAR_FACE_SILENCE_BEFORE_EOS_MS);
+    static constexpr uint32_t kTrailingFrames =
+        CONFIG_BAR_FACE_TRAILING_FRAMES;
+    static constexpr uint32_t kShortNoiseAbandonTicks =
+        detail::msToTicks(CONFIG_BAR_FACE_SHORT_NOISE_ABANDON_MS);
+    static constexpr uint32_t kWaitSessionTicks =
+        detail::secToTicks(CONFIG_BAR_FACE_WAIT_SESSION_SEC);
+    static constexpr uint32_t kFollowUpSilenceTicks =
+        detail::secToTicks(CONFIG_BAR_FACE_FOLLOWUP_SILENCE_SEC);
+    static constexpr uint32_t kPlaybackTimeoutTicks =
+        detail::secToTicks(CONFIG_BAR_FACE_PLAYBACK_TIMEOUT_SEC);
+    static constexpr uint32_t kPlaybackGapTicks =
+        detail::secToTicks(CONFIG_BAR_FACE_PLAYBACK_GAP_SEC);
+    static constexpr uint32_t kFollowupTimeoutTicks =
+        detail::secToTicks(CONFIG_BAR_FACE_FOLLOWUP_TIMEOUT_SEC);
+    // NOTE: speaker->mic feedback prevention is now handled by
     // VoiceDetectionService::EnableVoiceProcessing(false) during Playback state.
 
     // Recording tracking
@@ -241,6 +321,8 @@ private:
     QueueHandle_t encodePendQ_ = nullptr;  ///< frames to encode
     TaskHandle_t encodeTask_   = nullptr;  ///< OPUS encode task
     TaskHandle_t playbackTask_ = nullptr;  ///< OPUS decode + playback task
+    bool         encodeExtStack_   = false;
+    bool         playbackExtStack_ = false;
 
     // ── Speaker playback queue (replaces ring buffer) ──────────────────
 
@@ -250,9 +332,11 @@ private:
     uint8_t*      playPool_       = nullptr;  ///< kPlayPoolSize × kPlayBufSize
     QueueHandle_t playFreeQ_      = nullptr;  ///< available pool buffers (holds uint8_t*)
     QueueHandle_t playPendQ_      = nullptr;  ///< frames to decode (holds uint8_t*)
+    bool          playQExt_       = false;    ///< play queues in PSRAM
+    bool          encodeQExt_     = false;    ///< encode queues in PSRAM
     volatile bool playbackRunning_ = false;
     volatile bool endOfResponseReceived_ = false;
-    volatile bool pendingStop_ = false;  ///< set by goIdle() during Playback — playback task transitions when queue drained
+    volatile bool pendingStop_ = false;  ///< set by goIdle() during Playback - playback task transitions when queue drained
 
     // ── Tick timer ─────────────────────────────────────────────────────
 
@@ -260,6 +344,7 @@ private:
 
     // ── Display task (SPI transfers require task context) ─────────────
     TaskHandle_t displayTask_    = nullptr;
+    bool         displayExtStack_ = false;
     volatile bool displayTaskRunning_ = false;
     volatile const char* pendingAsset_ = nullptr;
 

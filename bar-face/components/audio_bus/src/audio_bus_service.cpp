@@ -12,9 +12,9 @@
 
 #include <cmath>
 
-static constexpr char TAG[] = "AudioBus";
+static constexpr char TAG[] = "audio";
 
-// ── I2S pin mapping (ES8311 audio codec — shared duplex bus) ───────────
+// ── I2S pin mapping (ES8311 audio codec - shared duplex bus) ───────────
 
 static constexpr gpio_num_t kI2sMclk = static_cast<gpio_num_t>(CONFIG_EMBED_AUDIO_I2S_MCLK);
 static constexpr gpio_num_t kI2sBck  = static_cast<gpio_num_t>(CONFIG_EMBED_AUDIO_I2S_BCK);
@@ -279,7 +279,7 @@ void AudioBusService::playBeep(int freqHz, int durationMs) {
 // ── speak() ────────────────────────────────────────────────────────────
 
 bool AudioBusService::speak(const char* pinyin) {
-    ESP_LOGW(TAG, "TTS not available — cannot speak: %s", pinyin);
+    ESP_LOGW(TAG, "TTS not available - cannot speak: %s", pinyin);
     return false;
 }
 

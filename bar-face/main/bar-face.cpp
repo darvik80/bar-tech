@@ -42,7 +42,7 @@
 
 namespace {
 
-constexpr char TAG[] = "Main";
+constexpr char TAG[] = "main";
 
 constexpr char kAppModel[]   = "ESP32-S3";
 constexpr char kAppName[]    = "BarFace";
@@ -106,7 +106,7 @@ void playBootSpeakOnce(embed::ServiceRegistry& registry) {
     if (!pwmReady) {
         pwmReady = pwmSpk.init(13);
         if (!pwmReady) {
-            ESP_LOGW(TAG, "PWM speaker init failed — boot speak skipped");
+            ESP_LOGW(TAG, "PWM speaker init failed - boot speak skipped");
             return;
         }
     }
@@ -125,7 +125,7 @@ void playBootSpeakOnce(embed::ServiceRegistry& registry) {
 // ── app_main ───────────────────────────────────────────────────────────
 
 extern "C" void app_main() {
-    ESP_LOGI(TAG, "BarFace → Cogitor IoT Platform (bar-tech)");
+    ESP_LOGI(TAG, "BarFace -> Cogitor IoT Platform (bar-tech)");
 
     embed::startFactoryResetGpioWatch();
 
@@ -138,7 +138,7 @@ extern "C" void app_main() {
     const bool rstBurst = embed::checkRstBurstFactoryReset();
     const bool gpioHold = embed::factoryResetGpioHeld();
     if (rstBurst || gpioHold) {
-        ESP_LOGW(TAG, "factory reset — wiping fctry + config portal (rst=%d gpio=%d)",
+        ESP_LOGW(TAG, "factory reset - wiping fctry + config portal (rst=%d gpio=%d)",
                  rstBurst ? 1 : 0, gpioHold ? 1 : 0);
         embed::factoryResetSettings();
     }
@@ -215,28 +215,28 @@ extern "C" void app_main() {
         registry.createService<cogitor::iot::DeviceInfo>();
     } else if (!portal) {
         ESP_LOGW(TAG,
-                 "Cogitor creds missing — config HTTP on STA; "
+                 "Cogitor creds missing - config HTTP on STA; "
                  "or hold BOOT to open SoftAP portal");
     }
 
-    // Display — GC9A01 or ST7789 via board Kconfig / sdkconfig.defaults.*
+    // Display - GC9A01 or ST7789 via board Kconfig / sdkconfig.defaults.*
     registry.createService<embed::display::DisplayService>();
 #if defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
-    // ES8311 duplex — speaker + mic
+    // ES8311 duplex - speaker + mic
     registry.createService<embed::audio::AudioBusService>();
 #endif
-    // Monitor — logs WiFi, MQTT, metrics
+    // Monitor - logs WiFi, MQTT, metrics
     registry.createService<MonitorService>();
 
 #if defined(CONFIG_BAR_FACE_ENABLE_VOICE) && CONFIG_BAR_FACE_ENABLE_VOICE
     registry.createService<embed::audio::VoiceDetectionService>();
     registry.createService<embed::audio::SessionManagerService>();
-    ESP_LOGI(TAG, "voice on — SessionManager drives face + UDP Opus");
+    ESP_LOGI(TAG, "voice on - SessionManager drives face + UDP Opus");
 #else
 #if defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
-    ESP_LOGW(TAG, "voice off — slideshow (ai board), boot speak only");
+    ESP_LOGW(TAG, "voice off - slideshow (ai board), boot speak only");
 #else
-    ESP_LOGW(TAG, "voice off — slideshow (GC9A01), boot speak only");
+    ESP_LOGW(TAG, "voice off - slideshow (GC9A01), boot speak only");
 #endif
 #endif
 
@@ -265,9 +265,9 @@ extern "C" void app_main() {
     playBootSpeakOnce(registry);
 
     if (portal) {
-        ESP_LOGW(TAG, "CONFIG PORTAL AP=%s → http://192.168.4.1/", wifi->apSsid());
+        ESP_LOGW(TAG, "CONFIG PORTAL AP=%s -> http://192.168.4.1/", wifi->apSsid());
     } else if (mqttOk) {
-        ESP_LOGI(TAG, "running — WiFi+MQTT → Cogitor (%.*s.%.*s)",
+        ESP_LOGI(TAG, "running - WiFi+MQTT -> Cogitor (%.*s.%.*s)",
                  static_cast<int>(credentials->productId().size()),
                  credentials->productId().data(),
                  static_cast<int>(credentials->deviceId().size()),
@@ -319,7 +319,7 @@ extern "C" void app_main() {
             if (!disp->showAsset(face)) {
                 ESP_LOGW(TAG, "showAsset failed: %s", face);
             } else {
-                ESP_LOGI(TAG, "face → %s", face);
+                ESP_LOGI(TAG, "face -> %s", face);
             }
         }
     }

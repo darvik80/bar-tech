@@ -5,7 +5,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-static constexpr char TAG[] = "ES8311";
+static constexpr char TAG[] = "es8311";
 
 // ── Register map (from espressif/esp_codec_dev device/es8311/es8311_reg.h) ─
 
@@ -133,11 +133,11 @@ esp_err_t es8311_init(i2c_master_bus_handle_t bus, uint8_t devAddr,
     ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(bus, &devCfg, &s_dev),
                         TAG, "i2c device add failed");
 
-    // Probe: read chip version — fails immediately if wiring/address is wrong
+    // Probe: read chip version - fails immediately if wiring/address is wrong
     uint8_t ver = 0;
     esp_err_t ret = esRead(ES8311_CHVER_REGFF, &ver);
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "no ACK on 0x%02X — check SDA/SCL wiring and I2C address",
+        ESP_LOGE(TAG, "no ACK on 0x%02X - check SDA/SCL wiring and I2C address",
                  devAddr);
         return ret;
     }
@@ -153,7 +153,7 @@ esp_err_t es8311_init(i2c_master_bus_handle_t bus, uint8_t devAddr,
     if (reg0D != 0xFA) {
         ret |= esWrite(ES8311_SYSTEM_REG0D, 0xFA);
     }
-    // I2C noise immunity; the first write may occasionally fail — write twice
+    // I2C noise immunity; the first write may occasionally fail - write twice
     ret |= esWrite(ES8311_GPIO_REG44, 0x08);
     ret |= esWrite(ES8311_GPIO_REG44, 0x08);
 

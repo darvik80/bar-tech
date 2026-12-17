@@ -36,6 +36,15 @@ pub struct VoicePipelineConfig {
     pub phase: VoicePhase,
     #[serde(default = "default_recordings_dir")]
     pub recordings_dir: String,
+    /// Drop record-phase WAVs shorter than this (ms @ 16 kHz mono s16).
+    #[serde(default = "default_min_recording_ms")]
+    pub min_recording_ms: u64,
+    /// Record phase: rotate WAV files every N ms while uplink continues (0 = only on EOS).
+    #[serde(default = "default_wav_chunk_ms")]
+    pub wav_chunk_ms: u64,
+    /// Full-phase STT: treat below this whole-buffer RMS as silence.
+    #[serde(default = "default_min_rms")]
+    pub min_rms: f32,
 }
 
 impl Default for VoicePipelineConfig {
@@ -43,12 +52,27 @@ impl Default for VoicePipelineConfig {
         Self {
             phase: VoicePhase::Record,
             recordings_dir: default_recordings_dir(),
+            min_recording_ms: default_min_recording_ms(),
+            wav_chunk_ms: default_wav_chunk_ms(),
+            min_rms: default_min_rms(),
         }
     }
 }
 
 fn default_recordings_dir() -> String {
     "data/recordings".into()
+}
+
+fn default_min_recording_ms() -> u64 {
+    1000
+}
+
+fn default_wav_chunk_ms() -> u64 {
+    60_000
+}
+
+fn default_min_rms() -> f32 {
+    12.0
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -1,43 +1,44 @@
 #include "opus_codec.hpp"
 
+#include "embed/heap.hpp"
 #include "opus.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 
-static constexpr char TAG[] = "OpusCodec";
+static constexpr char TAG[] = "opus";
 
 namespace embed::audio {
 
 bool OpusCodec::init(int sampleRate, int channels) {
     destroy();
 
-    // Pre-allocate encoder/decoder in PSRAM to save internal RAM for task stacks
+    // Prefer PSRAM when CONFIG_EMBED_PREFER_PSRAM + SPIRAM present.
     int err = 0;
     int encSize = opus_encoder_get_size(channels);
-    encoder_ = heap_caps_calloc(1, encSize, MALLOC_CAP_SPIRAM);
+    encoder_ = embed::heap::callocPreferPsram(1, static_cast<size_t>(encSize));
     if (!encoder_) {
-        ESP_LOGE(TAG, "encoder PSRAM alloc failed (%d bytes)", encSize);
+        ESP_LOGE(TAG, "encoder alloc failed (%d bytes)", encSize);
         return false;
     }
     err = opus_encoder_init(static_cast<OpusEncoder*>(encoder_),
                             sampleRate, channels, OPUS_APPLICATION_AUDIO);
     if (err != OPUS_OK) {
         ESP_LOGE(TAG, "opus_encoder_init failed: %d", err);
-        heap_caps_free(encoder_);
+        embed::heap::free(encoder_);
         encoder_ = nullptr;
         return false;
     }
     auto* enc = static_cast<OpusEncoder*>(encoder_);
-    opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(0));       // match xiaozhi — minimal CPU
+    opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(0));       // match xiaozhi - minimal CPU
     opus_encoder_ctl(enc, OPUS_SET_BITRATE(OPUS_AUTO));  // adaptive bitrate
     opus_encoder_ctl(enc, OPUS_SET_VBR(1));
     opus_encoder_ctl(enc, OPUS_SET_DTX(1));
 
     int decSize = opus_decoder_get_size(channels);
-    decoder_ = heap_caps_calloc(1, decSize, MALLOC_CAP_SPIRAM);
+    decoder_ = embed::heap::callocPreferPsram(1, static_cast<size_t>(decSize));
     if (!decoder_) {
-        ESP_LOGE(TAG, "decoder PSRAM alloc failed (%d bytes)", decSize);
-        heap_caps_free(encoder_);
+        ESP_LOGE(TAG, "decoder alloc failed (%d bytes)", decSize);
+        embed::heap::free(encoder_);
         encoder_ = nullptr;
         return false;
     }
@@ -45,26 +46,27 @@ bool OpusCodec::init(int sampleRate, int channels) {
                             sampleRate, channels);
     if (err != OPUS_OK) {
         ESP_LOGE(TAG, "opus_decoder_init failed: %d", err);
-        heap_caps_free(decoder_);
-        heap_caps_free(encoder_);
+        embed::heap::free(decoder_);
+        embed::heap::free(encoder_);
         encoder_ = nullptr;
         decoder_ = nullptr;
         return false;
     }
 
-    ESP_LOGI(TAG, "initialized — %d Hz, %d ch, AUDIO, auto-bitrate VBR+DTX "
-             "(enc=%d bytes in PSRAM, dec=%d bytes in PSRAM)",
-             sampleRate, channels, encSize, decSize);
+    ESP_LOGI(TAG, "initialized - %d Hz, %d ch, AUDIO, auto-bitrate VBR+DTX "
+             "(enc=%d, dec=%d, prefer_psram=%d)",
+             sampleRate, channels, encSize, decSize,
+             (int)embed::heap::preferPsram());
     return true;
 }
 
 void OpusCodec::destroy() {
     if (encoder_) {
-        heap_caps_free(encoder_);
+        embed::heap::free(encoder_);
         encoder_ = nullptr;
     }
     if (decoder_) {
-        heap_caps_free(decoder_);
+        embed::heap::free(decoder_);
         decoder_ = nullptr;
     }
 }

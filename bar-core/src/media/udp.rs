@@ -1,3 +1,4 @@
+use super::record::write_wav_chunk;
 use super::session::{AudioSession, SessionState};
 use crate::config::AudioConfig;
 use anyhow::{anyhow, Result};
@@ -19,7 +20,15 @@ pub const FLAG_END_OF_RESPONSE: u8 = 0x02;
 const MAX_CONCURRENT: usize = 3;
 const MAX_PACKET: usize = 2048;
 const MIN_AUDIO_BYTES: usize = 8000;
-const SESSION_TIMEOUT_SECS: u64 = 120;
+const SESSION_TIMEOUT_SECS: u64 = 600;
+
+/// Live WAV rotation while the device keeps uplinking (record phase).
+#[derive(Clone, Debug, Default)]
+pub struct WavRotateConfig {
+    pub dir: String,
+    /// Bytes of PCM16 mono before opening a new file. 0 = only flush on EOS.
+    pub chunk_bytes: usize,
+}
 
 #[derive(Clone)]
 pub struct SpeechComplete {
@@ -36,22 +45,32 @@ pub struct UdpServer {
 }
 
 impl UdpServer {
-    pub async fn bind(cfg: AudioConfig) -> Result<(Self, mpsc::Receiver<SpeechComplete>)> {
+    pub async fn bind(
+        cfg: AudioConfig,
+        wav: WavRotateConfig,
+    ) -> Result<(Self, mpsc::Receiver<SpeechComplete>)> {
         let sock = UdpSocket::bind(format!("{}:{}", cfg.udp_bind, cfg.udp_port)).await?;
-        info!(addr = %sock.local_addr()?, "udp audio listening");
+        info!(
+            addr = %sock.local_addr()?,
+            wav_dir = %wav.dir,
+            chunk_bytes = wav.chunk_bytes,
+            "udp audio listening"
+        );
         let sock = Arc::new(sock);
         let sessions = Arc::new(Mutex::new(HashMap::new()));
         let (tx, rx) = mpsc::channel(16);
+        let wav = Arc::new(wav);
 
         let sock_c = sock.clone();
         let sessions_c = sessions.clone();
+        let wav_c = wav.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; MAX_PACKET];
             loop {
                 match sock_c.recv_from(&mut buf).await {
                     Ok((n, addr)) => {
                         if let Err(e) =
-                            handle_packet(&sessions_c, &tx, &buf[..n], addr).await
+                            handle_packet(&sessions_c, &tx, &wav_c, &buf[..n], addr).await
                         {
                             warn!(error = %e, "udp packet error");
                         }
@@ -184,6 +203,7 @@ pub struct SessionInfo {
 async fn handle_packet(
     sessions: &Arc<Mutex<HashMap<u32, AudioSession>>>,
     tx: &mpsc::Sender<SpeechComplete>,
+    wav: &WavRotateConfig,
     data: &[u8],
     addr: SocketAddr,
 ) -> Result<()> {
@@ -195,7 +215,28 @@ async fn handle_packet(
 
     let mut guard = sessions.lock().await;
     let Some(session) = guard.get_mut(&udp_session_id) else {
-        warn!(udp_session_id, %addr, "unknown udp session");
+        // Device may still TX for a few packets after SpeechComplete remove —
+        // rate-limit so one stuck uplink cannot drown the log.
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+        static LAST_ID: AtomicU32 = AtomicU32::new(0);
+        static LAST_MS: AtomicU64 = AtomicU64::new(0);
+        static SUPPRESSED: AtomicU32 = AtomicU32::new(0);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let prev_id = LAST_ID.swap(udp_session_id, Ordering::Relaxed);
+        let prev_ms = LAST_MS.swap(now_ms, Ordering::Relaxed);
+        if prev_id == udp_session_id && now_ms.saturating_sub(prev_ms) < 1000 {
+            SUPPRESSED.fetch_add(1, Ordering::Relaxed);
+        } else {
+            let n = SUPPRESSED.swap(0, Ordering::Relaxed);
+            if n > 0 {
+                warn!(udp_session_id, %addr, suppressed = n, "unknown udp session");
+            } else {
+                warn!(udp_session_id, %addr, "unknown udp session");
+            }
+        }
         return Ok(());
     };
     if !session.validate_sequence(frame_seq) {
@@ -226,21 +267,45 @@ async fn handle_packet(
         }
     }
 
+    // Mid-stream rotation: reopen WAV while device keeps sending (no EOS yet).
+    if wav.chunk_bytes > 0 && !wav.dir.is_empty() && !session.speech_ended {
+        while session.pcm_buffer.len() >= wav.chunk_bytes {
+            let chunk: Vec<u8> = session.pcm_buffer.drain(..wav.chunk_bytes).collect();
+            let part = session.wav_part;
+            session.wav_part = session.wav_part.saturating_add(1);
+            let sid = session.session_id.clone();
+            let did = session.device_id.clone();
+            if let Err(e) = write_wav_chunk(&wav.dir, &did, &sid, part, &chunk) {
+                warn!(error = %e, part, "wav chunk rotate failed");
+            }
+        }
+    }
+
     if session.speech_ended && !session.callback_called {
         session.callback_called = true;
         let pcm = std::mem::take(&mut session.pcm_buffer);
+        let part = session.wav_part;
         let session_id = session.session_id.clone();
         let device_id = session.device_id.clone();
+        session.wav_part = 0;
         session.speech_ended = false;
         session.callback_called = false;
         session.speech_started = false;
         session.created_at = std::time::Instant::now();
         drop(guard);
-        if pcm.len() < MIN_AUDIO_BYTES {
+
+        // Final (or only) chunk on EOS when record-phase dir is set.
+        if !pcm.is_empty() && !wav.dir.is_empty() {
+            if let Err(e) = write_wav_chunk(&wav.dir, &device_id, &session_id, part, &pcm) {
+                warn!(error = %e, part, "final wav chunk failed");
+            }
+        }
+
+        if pcm.len() < MIN_AUDIO_BYTES && part == 0 {
             warn!(
                 session = %session_id,
                 bytes = pcm.len(),
-                "speech short — still emit SpeechComplete for record/close"
+                "speech short - still emit SpeechComplete for record/close"
             );
         }
         let evt = SpeechComplete {

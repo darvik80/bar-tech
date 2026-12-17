@@ -7,7 +7,7 @@ namespace embed::audio {
 
 /// Thin RAII wrapper around libopus encoder + decoder.
 ///
-/// Configured for 16 kHz mono VOIP — matches the UDP audio protocol
+/// Configured for 16 kHz mono VOIP - matches the UDP audio protocol
 /// (20 ms frames = 320 samples).
 class OpusCodec {
 public:
