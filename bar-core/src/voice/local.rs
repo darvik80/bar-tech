@@ -35,7 +35,8 @@ impl SttEngine for LocalStt {
         let form = reqwest::multipart::Form::new()
             .part("file", part)
             .text("language", self.language.clone())
-            .text("response_format", "json");
+            .text("response_format", "json")
+            .text("no_context", "true");
         let url = format!("{}/inference", self.base_url);
         let resp = self.http.post(&url).multipart(form).send().await?;
         let status = resp.status();
@@ -44,12 +45,15 @@ impl SttEngine for LocalStt {
             return Err(anyhow!("local stt {status}: {body}"));
         }
         // whisper.cpp server returns {"text":"..."} or plain text
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
-            if let Some(t) = v.get("text").and_then(|x| x.as_str()) {
-                return Ok(t.trim().to_string());
-            }
-        }
-        Ok(body.trim().to_string())
+        let text = if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+            v.get("text")
+                .and_then(|x| x.as_str())
+                .map(|t| t.trim().to_string())
+                .unwrap_or_else(|| body.trim().to_string())
+        } else {
+            body.trim().to_string()
+        };
+        Ok(text)
     }
 }
 

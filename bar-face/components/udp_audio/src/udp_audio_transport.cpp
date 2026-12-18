@@ -268,8 +268,9 @@ void UdpAudioTransport::sendFrame(const uint8_t* payload, size_t len,
     const size_t pktLen = kHeaderSize + len;
     // Stack-allocate for small frames, heap for large ones
     uint8_t stackBuf[128];
-    uint8_t* buf = (pktLen <= sizeof(stackBuf)) ? stackBuf
-                                                : static_cast<uint8_t*>(malloc(pktLen));
+    uint8_t* buf = (pktLen <= sizeof(stackBuf))
+                       ? stackBuf
+                       : static_cast<uint8_t*>(embed::heap::mallocPreferPsram(pktLen));
     if (!buf) {
         ESP_LOGE(TAG, "alloc failed for %zu byte packet", pktLen);
         return;
@@ -311,7 +312,7 @@ void UdpAudioTransport::sendFrame(const uint8_t* payload, size_t len,
                  framesSent_, len, flags, sent);
     }
 
-    if (buf != stackBuf) free(buf);
+    if (buf != stackBuf) embed::heap::free(buf);
 }
 
 // ── sendPreRoll ─────────────────────────────────────────────────────────

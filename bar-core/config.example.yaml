@@ -26,15 +26,19 @@ audio:
   udp_port: 50004
   advertise_ip: "192.168.1.28"
 
-# Phase1: record = Opus→WAV only. full = STT→dialog→TTS.
+# record = Opus→optional WAV. listen = chunked STT log. full = STT→dialog→TTS.
 voice:
-  phase: record
+  phase: listen
+  write_wav: false
   recordings_dir: "data/recordings"
   min_recording_ms: 1000   # skip shorter takes (record + full)
+  wav_chunk_ms: 60000      # WAV rotate when write_wav=true
+  stt_chunk_ms: 3000       # streaming STT Whisper chunk
   min_rms: 12.0            # full-phase: below = treat as silence
 
 stt:
   mode: local   # local | cloud
+  stream_url: "ws://127.0.0.1:6006"   # sherpa-onnx online ws; empty = Whisper on EOS
   local:
     base_url: "http://127.0.0.1:8082"
     language: "ru"

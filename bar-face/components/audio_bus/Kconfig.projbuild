@@ -74,11 +74,11 @@ menu "Embed — Audio Bus (ES8311 duplex I2S)"
 
     config EMBED_AUDIO_MIC_GAIN_DB
         int "Microphone PGA gain (dB)"
-        default 18
+        default 24
         range 0 42
         help
             Analog microphone gain (0..42 dB, rounded to 6 dB steps).
-            18 dB mid: 15 quiet, 24/30 often crackle.
+            24 dB for AFE uplink; 15–18 too quiet for STT; 30 may crackle.
 
     config EMBED_AUDIO_DAC_VOLUME
         int "DAC volume register (0-255)"

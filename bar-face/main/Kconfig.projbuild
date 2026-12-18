@@ -65,6 +65,15 @@ menu "Bar-face app"
                 Brief uplink window even if VAD already went silent (late RPC).
                 If no real speech in this window, session is abandoned (no EOS/WAV).
 
+        config BAR_FACE_PREROLL_MS
+            int "Mic pre-roll kept before session uplink (ms)"
+            default 1500
+            range 300 3000
+            help
+                PCM ring in PSRAM while Idle and WaitSession. Flushed as the
+                first uplink when Recording starts, so the word onset and the
+                RPC gap are not dropped. 1500 ms covers VAD lag plus MQTT RTT.
+
         config BAR_FACE_MIN_SPEECH_MS_FOR_EOS
             int "Min VAD speech before END_OF_SPEECH (ms)"
             default 800
@@ -97,10 +106,10 @@ menu "Bar-face app"
 
         config BAR_FACE_EOS_GOES_IDLE
             bool "EOS ends session (Idle), skip Playback"
-            default y
+            default n
             help
-                Record phase: after EOS go Idle (no TTS wait). Off = Playback path
-                for full STT/TTS later.
+                When y: after EOS go Idle (no TTS wait). When n: enter Playback and
+                wait for UDP downlink / END_OF_RESPONSE / timeout, then Idle.
 
         config BAR_FACE_SHORT_NOISE_ABANDON_MS
             int "Abandon short-noise take after silence (ms)"

@@ -11,6 +11,8 @@
 #include "opus_codec.hpp"
 
 #include "sdkconfig.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 #include <cstdint>
 #include <cstddef>
@@ -22,6 +24,9 @@
 #endif
 #ifndef CONFIG_BAR_FACE_FORCE_CAPTURE_MS
 #define CONFIG_BAR_FACE_FORCE_CAPTURE_MS 3000
+#endif
+#ifndef CONFIG_BAR_FACE_PREROLL_MS
+#define CONFIG_BAR_FACE_PREROLL_MS 1500
 #endif
 #ifndef CONFIG_BAR_FACE_MIN_SPEECH_MS_FOR_EOS
 #define CONFIG_BAR_FACE_MIN_SPEECH_MS_FOR_EOS 800
@@ -39,7 +44,7 @@
 #define CONFIG_BAR_FACE_SHORT_NOISE_ABANDON_MS 2000
 #endif
 #ifndef CONFIG_BAR_FACE_EOS_GOES_IDLE
-#define CONFIG_BAR_FACE_EOS_GOES_IDLE 1
+#define CONFIG_BAR_FACE_EOS_GOES_IDLE 0
 #endif
 #ifndef CONFIG_BAR_FACE_WAIT_SESSION_SEC
 #define CONFIG_BAR_FACE_WAIT_SESSION_SEC 5
@@ -79,6 +84,7 @@ struct EvtSessionClosed {};
 struct EvtEndOfResponse {};
 struct EvtAudioResponseStarted {};
 struct EvtResumeListening {};   // playback drained -> back to Recording for follow-up
+struct EvtDownlinkStart {};     // core-initiated session for voice message (no mic)
 
 // Tick-driven timeout events
 struct EvtSilenceTimeout {};
@@ -93,15 +99,18 @@ struct SRecording;
 struct SPlayback;
 struct SFollowup;
 
-struct SIdle        : embed::State<embed::On<EvtWakeWord, SWaitSession>> {};
+struct SIdle        : embed::State<embed::On<EvtWakeWord, SWaitSession>,
+                                   embed::On<EvtSessionStart, SRecording>,  // core may start without wake
+                                   embed::On<EvtDownlinkStart, SPlayback>> {};
 struct SWaitSession : embed::State<embed::On<EvtSessionStart, SRecording>,
+                                   embed::On<EvtDownlinkStart, SPlayback>,
                                    embed::On<EvtSessionStop, SIdle>> {};
 struct SRecording   : embed::State<embed::On<EvtUiThinking, SPlayback>,
                                    embed::On<EvtSilenceTimeout, SPlayback>,
                                    embed::On<EvtSessionStop, SIdle>,
                                    embed::On<EvtSessionClosed, SIdle>> {};
-struct SPlayback    : embed::State<embed::On<EvtPlaybackTimeout, SFollowup>,
-                                   embed::On<EvtPlaybackGap, SFollowup>,
+struct SPlayback    : embed::State<embed::On<EvtPlaybackTimeout, SIdle>,
+                                   embed::On<EvtPlaybackGap, SIdle>,
                                    embed::On<EvtResumeListening, SRecording>,
                                    embed::On<EvtUiThinking, SPlayback>,  // repeated thinking - stay in Playback
                                    embed::On<EvtSessionStop, SIdle>,
@@ -197,6 +206,11 @@ private:
 
     void processMicFrame(const int16_t* samples, size_t count);
     void sendMicFrame(const uint8_t* payload, size_t len, uint8_t flags);
+    void pushPreroll(const int16_t* samples, size_t count);
+    void clearPreroll();
+    /// Queue buffered PCM as the first uplink. Caller holds prerollMux_.
+    void flushPreroll();
+    bool queueMicFrame(const uint8_t* pcm, uint8_t flags);
 
     // ── Tick / timeout handling ────────────────────────────────────────
 
@@ -210,7 +224,8 @@ private:
 
     // ── OPUS codec tasks (separate encode + decode) ───────────────────
 
-    static constexpr size_t kEncodePoolSize    = 8;
+    // 32 × 60 ms ≈ 1.9 s, enough to queue the pre-roll burst plus live frames.
+    static constexpr size_t kEncodePoolSize    = 32;
     static constexpr size_t kEncodeTaskStack   = 28000;  // encode (SILK path) is stack-heavy
     // Decode-only task - far lighter than encode (xiaozhi runs BOTH directions
     // in one 24KB task). 16KB leaves headroom while fitting the largest
@@ -317,23 +332,19 @@ private:
     // ── OPUS codec task state ─────────────────────────────────────────
 
     uint8_t* encodePool_       = nullptr;  ///< kEncodePoolSize × kUdpFrameBytes
-    QueueHandle_t encodeFreeQ_ = nullptr;  ///< available pool buffers
-    QueueHandle_t encodePendQ_ = nullptr;  ///< frames to encode
-    TaskHandle_t encodeTask_   = nullptr;  ///< OPUS encode task
-    TaskHandle_t playbackTask_ = nullptr;  ///< OPUS decode + playback task
-    bool         encodeExtStack_   = false;
-    bool         playbackExtStack_ = false;
+    embed::Queue encodeFreeQ_;             ///< available pool buffers
+    embed::Queue encodePendQ_;             ///< frames to encode
+    embed::Task  encodeTask_;              ///< OPUS encode task
+    embed::Task  playbackTask_;            ///< OPUS decode + playback task
 
     // ── Speaker playback queue (replaces ring buffer) ──────────────────
 
-    static constexpr size_t kPlayPoolSize  = 64;   ///< max buffered playback frames
-    static constexpr size_t kPlayBufSize   = 512;  ///< bytes per frame buffer (header + OPUS)
+    static constexpr size_t kPlayPoolSize  = 64;    ///< max buffered playback frames
+    static constexpr size_t kPlayBufSize   = 1280;  ///< [u16 len]+Opus (bar-core can exceed 510 B)
 
-    uint8_t*      playPool_       = nullptr;  ///< kPlayPoolSize × kPlayBufSize
-    QueueHandle_t playFreeQ_      = nullptr;  ///< available pool buffers (holds uint8_t*)
-    QueueHandle_t playPendQ_      = nullptr;  ///< frames to decode (holds uint8_t*)
-    bool          playQExt_       = false;    ///< play queues in PSRAM
-    bool          encodeQExt_     = false;    ///< encode queues in PSRAM
+    uint8_t*     playPool_ = nullptr;  ///< kPlayPoolSize × kPlayBufSize
+    embed::Queue playFreeQ_;           ///< available pool buffers (holds uint8_t*)
+    embed::Queue playPendQ_;           ///< frames to decode (holds uint8_t*)
     volatile bool playbackRunning_ = false;
     volatile bool endOfResponseReceived_ = false;
     volatile bool pendingStop_ = false;  ///< set by goIdle() during Playback - playback task transitions when queue drained
@@ -343,8 +354,7 @@ private:
     esp_timer_handle_t tickTimer_ = nullptr;
 
     // ── Display task (SPI transfers require task context) ─────────────
-    TaskHandle_t displayTask_    = nullptr;
-    bool         displayExtStack_ = false;
+    embed::Task  displayTask_;
     volatile bool displayTaskRunning_ = false;
     volatile const char* pendingAsset_ = nullptr;
 
@@ -355,6 +365,17 @@ private:
 
     uint8_t* micAccum_    = nullptr;
     size_t   micAccumLen_ = 0;
+
+    // ── Pre-roll ring (PSRAM). Written by the mic callback, flushed on Recording.
+    static constexpr size_t kPrerollSamples =
+        (static_cast<size_t>(CONFIG_BAR_FACE_PREROLL_MS) * 16000u) / 1000u;
+    int16_t* prerollBuf_     = nullptr;
+    size_t   prerollWrite_   = 0;
+    size_t   prerollCount_   = 0;
+    SemaphoreHandle_t prerollMux_ = nullptr;
+    volatile bool prerollFlushed_ = false; ///< false until first Recording uplink is queued
+    bool     sosPending_     = false;      ///< START_OF_SPEECH still owed on the next real frame
+    uint32_t prerollSpeechTicks_ = 0;      ///< VAD speech ticks while WaitSession, copied into speechTicks_
 
     // ── Encode/Decode diagnostics ─────────────────────────────────────
 

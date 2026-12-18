@@ -24,6 +24,9 @@ bar-face/.cache/
 # Rust / bar-core
 bar-core/target/
 
+# Local aqt / scratch Qt SDK (if present)
+.qt/
+
 # Python leftovers / local data
 __pycache__/
 *.pyc

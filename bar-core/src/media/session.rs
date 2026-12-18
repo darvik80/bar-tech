@@ -29,6 +29,7 @@ pub struct AudioSession {
     pub last_seq: i32,
     pub expected_seq: u16,
     pub out_seq: u16,
+    pub uplink_frames: u32,
 }
 
 impl AudioSession {
@@ -50,6 +51,7 @@ impl AudioSession {
             last_seq: -1,
             expected_seq: 0,
             out_seq: 0,
+            uplink_frames: 0,
         })
     }
 

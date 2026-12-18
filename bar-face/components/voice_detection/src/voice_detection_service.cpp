@@ -263,6 +263,16 @@ void VoiceDetectionService::start() {
         ESP_LOGI(TAG, "WakeNet model: %s", afeConfig->wakenet_model_name);
     }
 
+    // Uplink uses fetch PCM. NS alone leaves speech too quiet for Whisper —
+    // AGC lifts envelope toward -3 dBFS without raising the analog PGA into crackle.
+    afeConfig->agc_init = true;
+    afeConfig->agc_mode = AFE_AGC_MODE_WEBRTC;
+    afeConfig->agc_compression_gain_db = 12;
+    afeConfig->agc_target_level_dbfs = 3;
+    ESP_LOGI(TAG, "AFE agc=%d ns=%d vad=%d linear_gain=%.2f",
+             (int)afeConfig->agc_init, (int)afeConfig->ns_init,
+             (int)afeConfig->vad_init, afeConfig->afe_linear_gain);
+
     // ── Create AFE instance ──
     auto* handle = esp_afe_handle_from_config(afeConfig);
     auto* data   = handle->create_from_config(afeConfig);

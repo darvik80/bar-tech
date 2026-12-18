@@ -23,9 +23,11 @@ pub struct AppConfig {
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum VoicePhase {
-    /// Decode Opus → write WAV, no STT/LLM/TTS.
+    /// Decode Opus → optional WAV, no STT/LLM/TTS.
     #[default]
     Record,
+    /// Decode Opus → chunked streaming STT to log only (no dialog/TTS).
+    Listen,
     /// Full STT → dialog → TTS path.
     Full,
 }
@@ -36,12 +38,19 @@ pub struct VoicePipelineConfig {
     pub phase: VoicePhase,
     #[serde(default = "default_recordings_dir")]
     pub recordings_dir: String,
+    /// When false, skip WAV files and `create_dir_all` (STT can still run).
+    #[serde(default = "default_write_wav")]
+    pub write_wav: bool,
     /// Drop record-phase WAVs shorter than this (ms @ 16 kHz mono s16).
     #[serde(default = "default_min_recording_ms")]
     pub min_recording_ms: u64,
     /// Record phase: rotate WAV files every N ms while uplink continues (0 = only on EOS).
+    /// Also used as fallback STT chunk size when `stt_chunk_ms` unset historically.
     #[serde(default = "default_wav_chunk_ms")]
     pub wav_chunk_ms: u64,
+    /// Streaming STT: PCM chunk length (ms @ 16 kHz) before Whisper call.
+    #[serde(default = "default_stt_chunk_ms")]
+    pub stt_chunk_ms: u64,
     /// Full-phase STT: treat below this whole-buffer RMS as silence.
     #[serde(default = "default_min_rms")]
     pub min_rms: f32,
@@ -52,9 +61,30 @@ impl Default for VoicePipelineConfig {
         Self {
             phase: VoicePhase::Record,
             recordings_dir: default_recordings_dir(),
+            write_wav: default_write_wav(),
             min_recording_ms: default_min_recording_ms(),
             wav_chunk_ms: default_wav_chunk_ms(),
+            stt_chunk_ms: default_stt_chunk_ms(),
             min_rms: default_min_rms(),
+        }
+    }
+}
+
+impl VoicePipelineConfig {
+    pub fn stt_chunk_bytes(&self) -> usize {
+        let ms = if self.stt_chunk_ms > 0 {
+            self.stt_chunk_ms
+        } else {
+            self.wav_chunk_ms.max(1000)
+        };
+        ((ms as f64) * 16000.0 * 2.0 / 1000.0) as usize
+    }
+
+    pub fn wav_chunk_bytes(&self) -> usize {
+        if !self.write_wav || self.wav_chunk_ms == 0 {
+            0
+        } else {
+            ((self.wav_chunk_ms as f64) * 16000.0 * 2.0 / 1000.0) as usize
         }
     }
 }
@@ -63,12 +93,20 @@ fn default_recordings_dir() -> String {
     "data/recordings".into()
 }
 
+fn default_write_wav() -> bool {
+    false
+}
+
 fn default_min_recording_ms() -> u64 {
     1000
 }
 
 fn default_wav_chunk_ms() -> u64 {
     60_000
+}
+
+fn default_stt_chunk_ms() -> u64 {
+    3_000
 }
 
 fn default_min_rms() -> f32 {
@@ -204,6 +242,9 @@ pub enum VoiceMode {
 #[derive(Debug, Clone, Deserialize)]
 pub struct SttConfig {
     pub mode: VoiceMode,
+    /// sherpa-onnx online websocket, e.g. ws://127.0.0.1:6006. Empty = Whisper on EOS.
+    #[serde(default)]
+    pub stream_url: String,
     pub local: SttLocalConfig,
     pub cloud: CloudVoiceConfig,
 }

@@ -73,9 +73,14 @@ No STT/LLM/TTS. Set `voice.phase: full` for the dialog pipeline.
 
 | Method | Path | Purpose |
 |--------|------|---------|
+| GET | `/` | Simple UI: live device + upload wav/mp3 |
 | GET | `/health` | Liveness |
 | GET | `/v1/devices` | Known devices |
+| GET | `/v1/devices/live` | Open UDP sessions |
+| POST | `/v1/devices/{id}/play` | Decode wav/mp3 → Opus UDP downlink |
 | POST | `/v1/rag/reload` | Re-embed `data/knowledge/*.md` |
+
+Open `http://127.0.0.1:8091/` while `cargo run` — same process, no extra app.
 
 ## Layout
 

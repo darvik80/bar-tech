@@ -1,11 +1,13 @@
 #include "session_manager_service.hpp"
 
+#include "embed/heap.hpp"
 #include "embed/registry.hpp"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "cJSON.h"
 #include "sdkconfig.h"
 
@@ -53,6 +55,8 @@ struct EncodeFrameMsg {
 void SessionManagerService::onStateChanged(const embed::TransitionTo<SWaitSession>&) {
     ESP_LOGI(TAG, "state: -> WaitSession (waiting for RPC cogitor.session.control, timeout 5s)");
     waitTicks_ = 0;
+    prerollFlushed_ = false;
+    prerollSpeechTicks_ = 0;
     requestDisplayAsset(kFaceListen);
 }
 
@@ -93,8 +97,8 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SRecording>
     if (playPendQ_ && playFreeQ_) {
         uint8_t* item;
         uint32_t drained = 0;
-        while (xQueueReceive(playPendQ_, &item, 0) == pdTRUE) {
-            xQueueSend(playFreeQ_, &item, 0);
+        while (xQueueReceive(playPendQ_.get(), &item, 0) == pdTRUE) {
+            xQueueSend(playFreeQ_.get(), &item, 0);
             drained++;
         }
         if (drained > 0) {
@@ -106,6 +110,11 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SRecording>
         // Follow-up: playback task already stopped (drained queue in playbackLoop).
         // Reset flag to ensure clean state.
         playbackRunning_ = false;
+        if (prerollMux_) xSemaphoreTake(prerollMux_, portMAX_DELAY);
+        clearPreroll();
+        prerollFlushed_ = true;
+        sosPending_ = false;
+        if (prerollMux_) xSemaphoreGive(prerollMux_);
         ESP_LOGI(TAG, "state: -> Recording (follow-up listening, 30s window)");
     } else {
         ESP_LOGI(TAG, "state: -> Recording");
@@ -116,17 +125,20 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SRecording>
         // rising edge (that used to clear forceCaptureTicks_ immediately).
         forceCaptureTicks_ = kForceCaptureTicks;
         wasSpeaking_ = isSpeaking_;
-        if (encodeFreeQ_ && encodePendQ_) {
-            uint8_t* buf = nullptr;
-            if (xQueueReceive(encodeFreeQ_, &buf, 0) == pdTRUE) {
-                memset(buf, 0, kUdpFrameBytes);
-                EncodeFrameMsg msg{buf, kFlagStartOfSpeech};
-                xQueueSendToBack(encodePendQ_, &msg, 0);
-                micFramesQueued_++;
-                ESP_LOGI(TAG, "START_OF_SPEECH armed on Recording entry (force=%u ticks, speaking=%d)",
-                         kForceCaptureTicks, (int)isSpeaking_);
-            }
+        // Speech that happened during WaitSession still counts, otherwise a
+        // word that ended before the RPC is abandoned as "no speech".
+        if (prerollSpeechTicks_ > 0) {
+            hadRealSpeech_ = true;
+            speechTicks_ = prerollSpeechTicks_;
         }
+        // First uplink is the pre-roll (onset + WaitSession gap), not a silent frame.
+        if (prerollMux_) xSemaphoreTake(prerollMux_, portMAX_DELAY);
+        sosPending_ = true;
+        flushPreroll();
+        prerollFlushed_ = true;
+        if (prerollMux_) xSemaphoreGive(prerollMux_);
+        ESP_LOGI(TAG, "START_OF_SPEECH armed on pre-roll (force=%u ticks, speaking=%d)",
+                 kForceCaptureTicks, (int)isSpeaking_);
     }
     // Listening face while mic is open (wake already set listen in WaitSession;
     // re-assert here so follow-up / attrs cannot leave wrong face).
@@ -134,6 +146,12 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SRecording>
 }
 
 void SessionManagerService::onStateChanged(const embed::TransitionTo<SPlayback>&) {
+    // EvtUiThinking while already playing must not re-drain playPendQ_ / reset gap.
+    if (playbackRunning_) {
+        ESP_LOGI(TAG, "Playback re-entry (ui) - no-op, skip drain");
+        return;
+    }
+
     // Reset ALL playback state FIRST - tick() reads these concurrently on esp_timer task.
     playbackTicks_       = 0;
     responseFrames_      = 0;
@@ -150,7 +168,12 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SPlayback>&
     ringBufWrites_       = 0;
 
     ESP_LOGI(TAG, "state: -> Playback (encode stats: queued=%u sent=%u playQ=%p)",
-             micFramesQueued_, micFramesSent_, playPendQ_);
+             micFramesQueued_, micFramesSent_, playPendQ_.get());
+
+    if (prerollMux_) xSemaphoreTake(prerollMux_, portMAX_DELAY);
+    clearPreroll();
+    prerollFlushed_ = false;
+    if (prerollMux_) xSemaphoreGive(prerollMux_);
 
     // Disable voice processing during TTS playback (xiaozhi-style).
     // Prevents speaker -> mic feedback from triggering false VAD/speech detection.
@@ -167,8 +190,8 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SPlayback>&
     if (encodePendQ_) {
         EncodeFrameMsg drain;
         uint32_t drained = 0;
-        while (xQueueReceive(encodePendQ_, &drain, 0) == pdTRUE) {
-            if (drain.buf) xQueueSend(encodeFreeQ_, &drain.buf, 0);
+        while (xQueueReceive(encodePendQ_.get(), &drain, 0) == pdTRUE) {
+            if (drain.buf) xQueueSend(encodeFreeQ_.get(), &drain.buf, 0);
             drained++;
         }
         if (drained > 0) {
@@ -182,8 +205,8 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SPlayback>&
     if (playPendQ_ && playFreeQ_) {
         uint8_t* item;
         uint32_t drained = 0;
-        while (xQueueReceive(playPendQ_, &item, 0) == pdTRUE) {
-            xQueueSend(playFreeQ_, &item, 0);
+        while (xQueueReceive(playPendQ_.get(), &item, 0) == pdTRUE) {
+            xQueueSend(playFreeQ_.get(), &item, 0);
             drained++;
         }
         if (drained > 0) {
@@ -211,6 +234,7 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SIdle>&) {
     playbackRunning_ = false;  // ensure playback task goes idle
     followUpRecording_ = false;
     sessionRequestPending_ = false;
+    prerollFlushed_ = false;
     idleEnterTick_ = tickCount_;
     // Re-enable voice processing; wake-word engine optional (VAD starts sessions).
     if (voice_) {
@@ -292,16 +316,16 @@ void SessionManagerService::start() {
     // are reliable across cores, unlike ring buffers in PSRAM).
     playPool_ = static_cast<uint8_t*>(
         heap_caps_calloc(kPlayPoolSize * kPlayBufSize, 1, MALLOC_CAP_SPIRAM));
-    playFreeQ_ = xQueueCreateWithCaps(kPlayPoolSize, sizeof(uint8_t*), MALLOC_CAP_SPIRAM);
-    playPendQ_ = xQueueCreateWithCaps(kPlayPoolSize, sizeof(uint8_t*), MALLOC_CAP_SPIRAM);
+    playFreeQ_ = embed::Queue::create(kPlayPoolSize, sizeof(uint8_t*));
+    playPendQ_ = embed::Queue::create(kPlayPoolSize, sizeof(uint8_t*));
     if (!playPool_ || !playFreeQ_ || !playPendQ_) {
         ESP_LOGE(TAG, "playback queue alloc failed (pool=%p freeQ=%p pendQ=%p)",
-                 playPool_, playFreeQ_, playPendQ_);
+                 playPool_, playFreeQ_.get(), playPendQ_.get());
         return;
     }
     for (size_t i = 0; i < kPlayPoolSize; ++i) {
         uint8_t* slot = playPool_ + i * kPlayBufSize;
-        xQueueSend(playFreeQ_, &slot, 0);
+        xQueueSend(playFreeQ_.get(), &slot, 0);
     }
     ESP_LOGI(TAG, "playback queue: %zu buffers × %zu bytes OK", kPlayPoolSize, kPlayBufSize);
     micAccum_ = static_cast<uint8_t*>(
@@ -310,6 +334,15 @@ void SessionManagerService::start() {
         ESP_LOGE(TAG, "mic buffer alloc failed");
         return;
     }
+    prerollBuf_ = static_cast<int16_t*>(
+        heap_caps_calloc(kPrerollSamples, sizeof(int16_t), MALLOC_CAP_SPIRAM));
+    prerollMux_ = xSemaphoreCreateMutex();
+    if (!prerollBuf_ || !prerollMux_) {
+        ESP_LOGE(TAG, "pre-roll alloc failed (buf=%p mux=%p)", prerollBuf_, prerollMux_);
+        return;
+    }
+    ESP_LOGI(TAG, "pre-roll ring: %u ms, %zu samples, PSRAM",
+             (unsigned)CONFIG_BAR_FACE_PREROLL_MS, kPrerollSamples);
 
     // OPUS encode task: pool of frame buffers + two queues (pool in PSRAM)
     encodePool_ = static_cast<uint8_t*>(
@@ -318,8 +351,8 @@ void SessionManagerService::start() {
         ESP_LOGE(TAG, "encode pool alloc failed");
         return;
     }
-    encodeFreeQ_ = xQueueCreate(kEncodePoolSize, sizeof(uint8_t*));
-    encodePendQ_ = xQueueCreate(kEncodePoolSize, sizeof(EncodeFrameMsg));
+    encodeFreeQ_ = embed::Queue::create(kEncodePoolSize, sizeof(uint8_t*));
+    encodePendQ_ = embed::Queue::create(kEncodePoolSize, sizeof(EncodeFrameMsg));
     if (!encodeFreeQ_ || !encodePendQ_) {
         ESP_LOGE(TAG, "encode queue alloc failed");
         return;
@@ -327,7 +360,7 @@ void SessionManagerService::start() {
     // Pre-populate free queue with all pool slots
     for (size_t i = 0; i < kEncodePoolSize; ++i) {
         uint8_t* slot = encodePool_ + i * kUdpFrameBytes;
-        xQueueSend(encodeFreeQ_, &slot, 0);
+        xQueueSend(encodeFreeQ_.get(), &slot, 0);
     }
     ESP_LOGI(TAG, "heap after encode pool: %u bytes free",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
@@ -349,8 +382,7 @@ void SessionManagerService::start() {
 
     // Display task - SPI transfers require task context (not timer callback)
     displayTaskRunning_ = true;
-    xTaskCreate(displayTaskEntry, "sess_display",
-                4096, this, 3, &displayTask_);
+    displayTask_ = embed::Task::create(displayTaskEntry, "sess_display", 4096, this, 3);
     ESP_LOGI(TAG, "heap after display task: %u bytes free",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 
@@ -376,10 +408,9 @@ void SessionManagerService::stop() {
 
     displayTaskRunning_ = false;
     if (displayTask_) {
-        xTaskNotifyGive(displayTask_);
+        xTaskNotifyGive(displayTask_.get());
         vTaskDelay(pdMS_TO_TICKS(100));
-        vTaskDelete(displayTask_);
-        displayTask_ = nullptr;
+        displayTask_.reset();
     }
 
     // Stop playback task FIRST (before draining - task might still be reading)
@@ -390,19 +421,19 @@ void SessionManagerService::stop() {
     // Now safe to delete playback queues (playback task is gone)
     if (playPendQ_) {
         uint8_t* item;
-        while (xQueueReceive(playPendQ_, &item, 0) == pdTRUE) {
-            xQueueSend(playFreeQ_, &item, 0);
+        while (xQueueReceive(playPendQ_.get(), &item, 0) == pdTRUE) {
+            xQueueSend(playFreeQ_.get(), &item, 0);
         }
-        vQueueDeleteWithCaps(playPendQ_); playPendQ_ = nullptr;
+        playPendQ_.reset();
     }
-    if (playFreeQ_) { vQueueDeleteWithCaps(playFreeQ_); playFreeQ_ = nullptr; }
+    playFreeQ_.reset();
     heap_caps_free(playPool_); playPool_ = nullptr;
 
     // Drain encode queue
     if (encodePendQ_) {
         EncodeFrameMsg msg{};
-        while (xQueueReceive(encodePendQ_, &msg, 0) == pdTRUE) {
-            if (msg.buf) xQueueSend(encodeFreeQ_, &msg.buf, 0);
+        while (xQueueReceive(encodePendQ_.get(), &msg, 0) == pdTRUE) {
+            if (msg.buf) xQueueSend(encodeFreeQ_.get(), &msg.buf, 0);
         }
     }
 
@@ -411,10 +442,15 @@ void SessionManagerService::stop() {
 
     // Cleanup PSRAM buffers
     heap_caps_free(encodePool_); encodePool_ = nullptr;
-    if (encodeFreeQ_) { vQueueDeleteWithCaps(encodeFreeQ_); encodeFreeQ_ = nullptr; }
-    if (encodePendQ_) { vQueueDeleteWithCaps(encodePendQ_); encodePendQ_ = nullptr; }
+    encodeFreeQ_.reset();
+    encodePendQ_.reset();
 
     heap_caps_free(micAccum_); micAccum_ = nullptr;
+    heap_caps_free(prerollBuf_); prerollBuf_ = nullptr;
+    if (prerollMux_) {
+        vSemaphoreDelete(prerollMux_);
+        prerollMux_ = nullptr;
+    }
 
     if (voice_) {
         voice_->setAudioFrameCallback(nullptr, this);  // clear only this service's callback
@@ -579,12 +615,17 @@ void SessionManagerService::handleSessionStart(
     int udpPort          = params.getInt("udp_port");
     udpSessionId_        = static_cast<uint32_t>(params.getInt("udp_session_id"));
     std::string sessId   = params.getString(kKeySessionId);
+    std::string purpose  = params.getString("purpose");  // "" | "listen" | "play"
 
     strncpy(sessionId_, sessId.c_str(), sizeof(sessionId_) - 1);
     sessionId_[sizeof(sessionId_) - 1] = '\0';
 
-    ESP_LOGI(TAG, "SESSION START: %s:%d session=%s udp_sess=%u",
-             serverIp.c_str(), udpPort, sessionId_, udpSessionId_);
+    const bool downlinkOnly =
+        (purpose == "play" || purpose == "downlink" || purpose == "voice_message");
+
+    ESP_LOGI(TAG, "SESSION START: %s:%d session=%s udp_sess=%u purpose=%s",
+             serverIp.c_str(), udpPort, sessionId_, udpSessionId_,
+             purpose.empty() ? "listen" : purpose.c_str());
 
     // Open UDP transport
     uint16_t localPort = udp_.open(serverIp.c_str(),
@@ -597,20 +638,26 @@ void SessionManagerService::handleSessionStart(
     }
     // Receive task already running (created at boot in udp_.init())
 
-    // Activate playback (codec task checks this flag before decoding)
-    playbackRunning_ = true;
-    followUpRecording_ = false;  // new session - not a follow-up
+    followUpRecording_ = false;
+    sessionRequestPending_ = false;
 
     // Codec task already running at boot - just drain leftover encode frames
     {
         EncodeFrameMsg drain;
-        while (xQueueReceive(encodePendQ_, &drain, 0) == pdTRUE) {
-            if (drain.buf) xQueueSend(encodeFreeQ_, &drain.buf, 0);
+        while (xQueueReceive(encodePendQ_.get(), &drain, 0) == pdTRUE) {
+            if (drain.buf) xQueueSend(encodeFreeQ_.get(), &drain.buf, 0);
         }
     }
 
-    // Dispatch through state machine (only handled in SWaitSession)
-    this->handle(EvtSessionStart{});
+    if (downlinkOnly) {
+        // Core voice message: hello packet → Playback (onStateChanged arms play).
+        udp_.sendFrame(nullptr, 0, 0);
+        this->handle(EvtDownlinkStart{});
+    } else {
+        // Listen path: allow downlink while Recording; SM → Recording.
+        playbackRunning_ = true;
+        this->handle(EvtSessionStart{});
+    }
 }
 
 void SessionManagerService::handleSessionStop(
@@ -654,16 +701,18 @@ void SessionManagerService::handleAttrUpdate(const char* json) {
         const char* state = uiState->valuestring;
         ESP_LOGI(TAG, "ui_state: %s", state);
 
-        // "thinking"/"speaking" -> transition to Playback
-        // This works for both initial Recording and follow-up Recording -
-        // the server signals it's generating a response, so we must play it.
+        // "thinking"/"speaking" -> Playback (wait for real UDP audio).
+        // Do NOT arm responseAudioStarted_ on ui_state alone — that starts the
+        // gap death clock before Opus arrives. Gap arms on first real frame.
         if (strcmp(state, kUiStateThinking) == 0 || strcmp(state, kUiStateSpeaking) == 0) {
-            this->handle(EvtUiThinking{});
-            // Server signals it's generating/speaking - reset audio gap timer
-            // so playback timeout doesn't fire before audio arrives.
-            if (strcmp(state, kUiStateSpeaking) == 0) {
-                responseAudioStarted_ = true;
-                lastAudioTick_ = tickCount_;
+            if (std::holds_alternative<SPlayback*>(getCurrentState())) {
+                if (strcmp(state, kUiStateSpeaking) == 0) {
+                    requestDisplayAsset(kFaceSpeaking);
+                } else {
+                    requestDisplayAsset(kFaceThinking);
+                }
+            } else {
+                this->handle(EvtUiThinking{});
             }
         } else if (strcmp(state, kUiStateIdle) == 0) {
             // ui_state=idle from server means it's done generating.
@@ -698,8 +747,8 @@ void SessionManagerService::goIdle(bool force) {
     // Drain encode queue - return all pending buffers to free pool
     if (encodePendQ_) {
         EncodeFrameMsg msg;
-        while (xQueueReceive(encodePendQ_, &msg, 0) == pdTRUE) {
-            if (msg.buf) xQueueSend(encodeFreeQ_, &msg.buf, 0);
+        while (xQueueReceive(encodePendQ_.get(), &msg, 0) == pdTRUE) {
+            if (msg.buf) xQueueSend(encodeFreeQ_.get(), &msg.buf, 0);
         }
     }
 
@@ -708,15 +757,12 @@ void SessionManagerService::goIdle(bool force) {
     // task regardless of which state the machine is currently in.
     pendingStop_ = true;
 
-    // If the playback task is still running (processing frames or about to
-    // finish), let it complete naturally. It will fire EvtResumeListening
-    // to transition to follow-up Recording when done.
-    // Check both queue depth AND playbackRunning_ - the task may be between
-    // frames (queue temporarily empty) but still active.
+    // If the playback task is still running, let it finish draining then Idle
+    // (pendingStop_ → goIdle, not follow-up Recording).
     if (!force && playbackRunning_) {
         ESP_LOGI(TAG, "goIdle: playback task still running (%u frames queued) - deferring",
-                 playPendQ_ ? (unsigned)uxQueueMessagesWaiting(playPendQ_) : 0);
-        return;  // playback task will fire EvtResumeListening when done
+                 playPendQ_ ? (unsigned)uxQueueMessagesWaiting(playPendQ_.get()) : 0);
+        return;  // playback task will call goIdle(true) when drained
     }
 
     // Playback task is not running - drain any stale frames from the queue.
@@ -725,8 +771,8 @@ void SessionManagerService::goIdle(bool force) {
     if (playPendQ_ && playFreeQ_) {
         uint8_t* item;
         uint32_t drained = 0;
-        while (xQueueReceive(playPendQ_, &item, 0) == pdTRUE) {
-            xQueueSend(playFreeQ_, &item, 0);
+        while (xQueueReceive(playPendQ_.get(), &item, 0) == pdTRUE) {
+            xQueueSend(playFreeQ_.get(), &item, 0);
             drained++;
         }
         if (drained > 0) {
@@ -767,7 +813,7 @@ void SessionManagerService::requestDisplayAsset(const char* asset) {
     if (!display_ || !asset) return;
     pendingAsset_ = asset;
     if (displayTask_) {
-        xTaskNotifyGive(displayTask_);
+        xTaskNotifyGive(displayTask_.get());
     }
 }
 
@@ -797,13 +843,24 @@ void SessionManagerService::onMicAudioFrame(const int16_t* samples,
     auto* self = static_cast<SessionManagerService*>(ctx);
     if (!self) return;
 
-    // NOTE: This callback runs in the vd_feed task context (limited stack).
-    // NO OPUS encoding here - it would overflow the feed task stack.
-    // Pre-roll buffering disabled (heap too expensive).
+    // NOTE: This callback runs in the vd fetch task context (limited stack).
+    // NO OPUS encoding here - it would overflow the fetch task stack.
+    // Idle / WaitSession keep the last BAR_FACE_PREROLL_MS in PSRAM so the
+    // word onset and the MQTT/RPC gap survive until Recording starts.
 
-    // Forward raw PCM to UDP when recording
-    bool isRecording = std::holds_alternative<SRecording*>(self->getCurrentState());
-    if (isRecording) {
+    if (!self->prerollMux_) return;
+    xSemaphoreTake(self->prerollMux_, portMAX_DELAY);
+    const bool recording = std::holds_alternative<SRecording*>(self->getCurrentState());
+    // Until the Recording entry flush finishes, live frames stay in the ring
+    // so the onset is sent before anything captured after the RPC.
+    const bool hold = !recording || !self->prerollFlushed_;
+    if (hold) {
+        self->pushPreroll(samples, count);
+    }
+    const bool live = recording && self->prerollFlushed_;
+    xSemaphoreGive(self->prerollMux_);
+
+    if (live) {
         self->processMicFrame(samples, count);
     }
 }
@@ -848,15 +905,11 @@ void SessionManagerService::processMicFrame(const int16_t* samples,
         bytesLeft    -= copy;
 
         if (micAccumLen_ >= kUdpFrameBytes) {
-            uint8_t* buf = nullptr;
-            if (xQueueReceive(encodeFreeQ_, &buf, 0) != pdTRUE) {
-                micAccumLen_ = 0;
-                return;
-            }
-            memcpy(buf, micAccum_, kUdpFrameBytes);
-            micAccumLen_ = 0;
-
             uint8_t flags = 0;
+            if (sosPending_) {
+                flags |= kFlagStartOfSpeech;
+                sosPending_ = false;
+            }
             if (!isSpeaking_ && trailingFrames_ > 0) {
                 trailingFrames_--;
                 if (trailingFrames_ == 0 && !endOfSpeechSent_) {
@@ -867,15 +920,124 @@ void SessionManagerService::processMicFrame(const int16_t* samples,
                 }
             }
 
-            EncodeFrameMsg msg{buf, flags};
-            xQueueSendToBack(encodePendQ_, &msg, pdMS_TO_TICKS(5));
-            micFramesQueued_++;
+            if (!queueMicFrame(micAccum_, flags)) {
+                micAccumLen_ = 0;
+                return;
+            }
+            micAccumLen_ = 0;
             if (micFramesQueued_ <= 3) {
                 ESP_LOGI(TAG, "mic frame #%u queued to encode (count=%zu, speaking=%d)",
                          micFramesQueued_, count, (int)isSpeaking_);
             }
         }
     }
+}
+
+void SessionManagerService::pushPreroll(const int16_t* samples, size_t count) {
+    if (!prerollBuf_ || !samples || count == 0) return;
+    if (count > kPrerollSamples) {
+        samples += count - kPrerollSamples;
+        count = kPrerollSamples;
+    }
+    const size_t free = kPrerollSamples - prerollCount_;
+    if (count > free) {
+        const size_t drop = count - free;
+        prerollCount_ -= drop;
+    }
+    // Read index is implied: oldest sample sits prerollCount_ behind write.
+    size_t write = prerollWrite_;
+    size_t first = kPrerollSamples - write;
+    if (first > count) first = count;
+    memcpy(prerollBuf_ + write, samples, first * sizeof(int16_t));
+    if (count > first) {
+        memcpy(prerollBuf_, samples + first, (count - first) * sizeof(int16_t));
+    }
+    prerollWrite_ = (write + count) % kPrerollSamples;
+    prerollCount_ += count;
+}
+
+void SessionManagerService::clearPreroll() {
+    prerollWrite_ = 0;
+    prerollCount_ = 0;
+}
+
+bool SessionManagerService::queueMicFrame(const uint8_t* pcm, uint8_t flags) {
+    if (!pcm || !encodeFreeQ_ || !encodePendQ_) return false;
+    uint8_t* buf = nullptr;
+    if (xQueueReceive(encodeFreeQ_.get(), &buf, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "encode pool empty, drop mic frame");
+        return false;
+    }
+    memcpy(buf, pcm, kUdpFrameBytes);
+    EncodeFrameMsg msg{buf, flags};
+    if (xQueueSendToBack(encodePendQ_.get(), &msg, 0) != pdTRUE) {
+        xQueueSend(encodeFreeQ_.get(), &buf, 0);
+        ESP_LOGW(TAG, "encode queue full, drop mic frame");
+        return false;
+    }
+    micFramesQueued_++;
+    return true;
+}
+
+void SessionManagerService::flushPreroll() {
+    if (!prerollBuf_ || prerollCount_ == 0) {
+        ESP_LOGI(TAG, "pre-roll flush: empty");
+        return;
+    }
+
+    const size_t held = prerollCount_;
+    size_t read = (prerollWrite_ + kPrerollSamples - prerollCount_) % kPrerollSamples;
+    uint32_t frames = 0;
+
+    while (prerollCount_ >= kUdpFrameSamples) {
+        uint8_t* buf = nullptr;
+        if (!encodeFreeQ_ || xQueueReceive(encodeFreeQ_.get(), &buf, 0) != pdTRUE) {
+            ESP_LOGW(TAG, "pre-roll flush: encode pool empty after %u frames", frames);
+            break;
+        }
+        size_t first = kPrerollSamples - read;
+        if (first > kUdpFrameSamples) first = kUdpFrameSamples;
+        memcpy(buf, prerollBuf_ + read, first * sizeof(int16_t));
+        if (kUdpFrameSamples > first) {
+            memcpy(buf + first * sizeof(int16_t), prerollBuf_,
+                   (kUdpFrameSamples - first) * sizeof(int16_t));
+        }
+        read = (read + kUdpFrameSamples) % kPrerollSamples;
+        prerollCount_ -= kUdpFrameSamples;
+
+        uint8_t flags = 0;
+        if (sosPending_) {
+            flags |= kFlagStartOfSpeech;
+            sosPending_ = false;
+        }
+        EncodeFrameMsg msg{buf, flags};
+        if (xQueueSendToBack(encodePendQ_.get(), &msg, 0) != pdTRUE) {
+            xQueueSend(encodeFreeQ_.get(), &buf, 0);
+            ESP_LOGW(TAG, "pre-roll flush: encode queue full after %u frames", frames);
+            break;
+        }
+        micFramesQueued_++;
+        frames++;
+    }
+
+    // Remainder stays in micAccum so the next live samples complete the frame.
+    micAccumLen_ = 0;
+    if (prerollCount_ > 0 && micAccum_) {
+        size_t left = prerollCount_;
+        size_t first = kPrerollSamples - read;
+        if (first > left) first = left;
+        memcpy(micAccum_, prerollBuf_ + read, first * sizeof(int16_t));
+        if (left > first) {
+            memcpy(micAccum_ + first * sizeof(int16_t), prerollBuf_,
+                   (left - first) * sizeof(int16_t));
+        }
+        micAccumLen_ = left * sizeof(int16_t);
+    }
+    prerollCount_ = 0;
+    prerollWrite_ = 0;
+
+    ESP_LOGI(TAG, "pre-roll flush: %u frames, %u ms held, remainder=%u bytes",
+             frames, (unsigned)((held * 1000u) / 16000u), (unsigned)micAccumLen_);
 }
 
 void SessionManagerService::sendMicFrame(const uint8_t* payload, size_t len,
@@ -917,33 +1079,40 @@ void SessionManagerService::onResponseFrame(const uint8_t* payload,
 
     // Write raw OPUS packet to playback queue for playback task to decode.
     // Format: [uint16_t opusLen][opusLen bytes] in a pooled buffer.
+    // Empty keepalives (len==0) must not refresh the gap timer.
     if (payload && len > 0) {
         if (!self->playFreeQ_ || !self->playPendQ_) {
             if (self->responseFrames_ <= 3) {
                 ESP_LOGE(TAG, "playback queues not initialized!");
             }
         } else {
-            uint8_t* buf = nullptr;
-            if (xQueueReceive(self->playFreeQ_, &buf, 0) == pdTRUE && buf) {
-                uint16_t opusLen = static_cast<uint16_t>(len);
-                memcpy(buf, &opusLen, sizeof(opusLen));
-                memcpy(buf + sizeof(opusLen), payload, len);
-                if (xQueueSend(self->playPendQ_, &buf, 0) != pdTRUE) {
-                    xQueueSend(self->playFreeQ_, &buf, 0);  // return to pool
-                    self->ringBufDrops_++;
-                    if (self->ringBufDrops_ <= 5 || self->ringBufDrops_ % 50 == 0) {
-                        ESP_LOGW(TAG, "playback queue full, dropping frame (drop #%u)", self->ringBufDrops_);
+            constexpr size_t kMaxOpus = kPlayBufSize - sizeof(uint16_t);
+            if (len > kMaxOpus) {
+                ESP_LOGW(TAG, "opus frame %zu > slot %zu - clamp/drop", len, kMaxOpus);
+                self->ringBufDrops_++;
+            } else {
+                uint8_t* buf = nullptr;
+                if (xQueueReceive(self->playFreeQ_.get(), &buf, 0) == pdTRUE && buf) {
+                    uint16_t opusLen = static_cast<uint16_t>(len);
+                    memcpy(buf, &opusLen, sizeof(opusLen));
+                    memcpy(buf + sizeof(opusLen), payload, len);
+                    if (xQueueSend(self->playPendQ_.get(), &buf, 0) != pdTRUE) {
+                        xQueueSend(self->playFreeQ_.get(), &buf, 0);  // return to pool
+                        self->ringBufDrops_++;
+                        if (self->ringBufDrops_ <= 5 || self->ringBufDrops_ % 50 == 0) {
+                            ESP_LOGW(TAG, "playback queue full, dropping frame (drop #%u)", self->ringBufDrops_);
+                        }
+                    } else {
+                        self->ringBufWrites_++;
+                        self->lastAudioTick_ = self->tickCount_;
                     }
                 } else {
-                    self->ringBufWrites_++;
-                }
-            } else {
-                self->ringBufDrops_++;
-                if (self->ringBufDrops_ <= 5 || self->ringBufDrops_ % 50 == 0) {
-                    ESP_LOGW(TAG, "no free playback buffers (drop #%u)", self->ringBufDrops_);
+                    self->ringBufDrops_++;
+                    if (self->ringBufDrops_ <= 5 || self->ringBufDrops_ % 50 == 0) {
+                        ESP_LOGW(TAG, "no free playback buffers (drop #%u)", self->ringBufDrops_);
+                    }
                 }
             }
-            self->lastAudioTick_ = self->tickCount_;
         }
     }
 
@@ -968,6 +1137,9 @@ void SessionManagerService::tick() {
     if (std::holds_alternative<SWaitSession*>(getCurrentState())) {
         waitTicks_++;
         constexpr uint32_t kWaitTimeout = 5 * 50;  // 5 seconds
+        if (isSpeaking_) {
+            prerollSpeechTicks_++;
+        }
         if (waitTicks_ >= kWaitTimeout) {
             ESP_LOGW(TAG, "wait session timeout (5s) - no cogitor.session.control "
                           "(MQTT down or server did not react to wake_word)");
@@ -1065,22 +1237,19 @@ void SessionManagerService::tick() {
         return;
     }
 
-    // Playback timeouts
+    // Playback timeouts (Kconfig kPlayback*Ticks)
     if (std::holds_alternative<SPlayback*>(getCurrentState())) {
         playbackTicks_++;
 
         if (!responseAudioStarted_) {
-            constexpr uint32_t kPlaybackTimeout = 30 * 50;  // 30 seconds - server needs time for STT + TTS
-            if (playbackTicks_ >= kPlaybackTimeout) {
-                ESP_LOGW(TAG, "playback timeout - no response audio (30s)");
-                this->handle(EvtPlaybackTimeout{});
+            if (playbackTicks_ >= kPlaybackTimeoutTicks) {
+                ESP_LOGW(TAG, "playback timeout - no response audio (%u ticks)",
+                         kPlaybackTimeoutTicks);
+                goIdle(true);
             }
-        } else {
-            constexpr uint32_t kGapTimeout = 5 * 50;  // 5 seconds
-            if (tickCount_ - lastAudioTick_ >= kGapTimeout) {
-                ESP_LOGI(TAG, "playback gap timeout -> Followup (5s)");
-                this->handle(EvtPlaybackGap{});
-            }
+        } else if (tickCount_ - lastAudioTick_ >= kPlaybackGapTicks) {
+            ESP_LOGI(TAG, "playback gap timeout -> Idle (%u ticks)", kPlaybackGapTicks);
+            goIdle(true);
         }
         return;
     }
@@ -1101,24 +1270,21 @@ void SessionManagerService::tick() {
 
 void SessionManagerService::startEncodeTask() {
     if (encodeTask_) return;
-    auto ret = xTaskCreatePinnedToCore(encodeTaskEntry, "sess_encode", kEncodeTaskStack,
-                                       this, 5, &encodeTask_, 0);
-    if (ret != pdPASS) {
+    encodeTask_ = embed::Task::createPinned(
+        encodeTaskEntry, "sess_encode", kEncodeTaskStack, this, 5, 0);
+    if (!encodeTask_) {
         ESP_LOGE(TAG, "encode task create FAILED (stack=%zu)", kEncodeTaskStack);
         ESP_LOGE(TAG, "  free_internal=%u, largest_block=%u",
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
-        encodeTask_ = nullptr;
         return;
     }
-    ESP_LOGI(TAG, "encode task created (stack=%zu, handle=%p)", kEncodeTaskStack, encodeTask_);
+    ESP_LOGI(TAG, "encode task created (stack=%zu handle=%p psram_stack=%d)",
+             kEncodeTaskStack, encodeTask_.get(), (int)encodeTask_.usesPsramStack());
 }
 
 void SessionManagerService::stopEncodeTask() {
-    if (encodeTask_) {
-        vTaskDelete(encodeTask_);
-        encodeTask_ = nullptr;
-    }
+    encodeTask_.reset();
 }
 
 void SessionManagerService::encodeTaskEntry(void* arg) {
@@ -1132,13 +1298,13 @@ void SessionManagerService::encodeLoop() {
 
     while (true) {
         EncodeFrameMsg msg;
-        if (xQueueReceive(encodePendQ_, &msg, pdMS_TO_TICKS(200)) == pdTRUE) {
+        if (xQueueReceive(encodePendQ_.get(), &msg, pdMS_TO_TICKS(200)) == pdTRUE) {
             if (msg.buf) {
                 int encLen = opus_.encode(
                     reinterpret_cast<const int16_t*>(msg.buf),
                     static_cast<int>(kUdpFrameSamples),
                     opusBuf, sizeof(opusBuf));
-                xQueueSend(encodeFreeQ_, &msg.buf, 0);
+                xQueueSend(encodeFreeQ_.get(), &msg.buf, 0);
                 if (encLen > 0) {
                     sendMicFrame(opusBuf, static_cast<size_t>(encLen), msg.flags);
                     micFramesSent_++;
@@ -1160,24 +1326,21 @@ void SessionManagerService::encodeLoop() {
 void SessionManagerService::startPlaybackTask() {
     if (playbackTask_) return;
     playbackRunning_ = false;  // idle until session starts
-    auto ret = xTaskCreatePinnedToCore(playbackTaskEntry, "sess_playback", kPlaybackTaskStack,
-                                       this, 6, &playbackTask_, 0);  // core 0 - same as UDP rx, avoids cross-core ring buffer issues
-    if (ret != pdPASS) {
+    playbackTask_ = embed::Task::createPinned(
+        playbackTaskEntry, "sess_playback", kPlaybackTaskStack, this, 6, 0);
+    if (!playbackTask_) {
         ESP_LOGE(TAG, "playback task create FAILED (stack=%zu)", kPlaybackTaskStack);
         ESP_LOGE(TAG, "  free_internal=%u, largest_block=%u",
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
-        playbackTask_ = nullptr;
         return;
     }
-    ESP_LOGI(TAG, "playback task created (stack=%zu, handle=%p, core=1)", kPlaybackTaskStack, playbackTask_);
+    ESP_LOGI(TAG, "playback task created (stack=%zu handle=%p psram_stack=%d)",
+             kPlaybackTaskStack, playbackTask_.get(), (int)playbackTask_.usesPsramStack());
 }
 
 void SessionManagerService::stopPlaybackTask() {
-    if (playbackTask_) {
-        vTaskDelete(playbackTask_);
-        playbackTask_ = nullptr;
-    }
+    playbackTask_.reset();
 }
 
 void SessionManagerService::playbackTaskEntry(void* arg) {
@@ -1204,7 +1367,7 @@ void SessionManagerService::playbackLoop() {
             // Receive one frame from the playback queue (blocks up to 100ms).
             // FreeRTOS queue is reliable across cores - unlike ring buffer in PSRAM.
             uint8_t* buf = nullptr;
-            if (xQueueReceive(playPendQ_, &buf, pdMS_TO_TICKS(100)) == pdTRUE && buf) {
+            if (xQueueReceive(playPendQ_.get(), &buf, pdMS_TO_TICKS(100)) == pdTRUE && buf) {
                 loopIterCount++;
                 uint16_t opusLen = 0;
                 memcpy(&opusLen, buf, sizeof(opusLen));
@@ -1246,7 +1409,7 @@ void SessionManagerService::playbackLoop() {
                     }
                 }
                 // Return buffer to free pool
-                xQueueSend(playFreeQ_, &buf, 0);
+                xQueueSend(playFreeQ_.get(), &buf, 0);
             } else {
                 emptyRecvCount++;
                 // Queue empty - check if we should stop
@@ -1257,11 +1420,8 @@ void SessionManagerService::playbackLoop() {
                     endOfResponseReceived_ = false;
                     pendingStop_ = false;
                     playbackRunning_ = false;
-                    // Transition back to Recording for 30s follow-up listening.
-                    // Set followUpRecording_ BEFORE the transition so onStateChanged
-                    // knows this is a follow-up entry (not initial Recording).
-                    followUpRecording_ = true;
-                    this->handle(EvtResumeListening{});
+                    // This stage: Idle after downlink (Followup only when full dialog).
+                    goIdle(true);
                 }
             }
         } else {
