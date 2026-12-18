@@ -3,9 +3,8 @@
 #include "embed/embed.hpp"
 #include "embed_core/wifi_service.hpp"
 #include <cstdint>
+#include <span>
 #include <vector>
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 
 namespace embed::audio {
 
@@ -30,11 +29,9 @@ static_assert(embed::Message<VoiceActivityEvent>);
 
 /// Callback for AFE-processed PCM (NS) after each fetch.
 /// Fires in the fetch task context (core 0).
-/// @param samples  pointer to PCM 16-bit mono samples
-/// @param count    number of samples (not bytes)
+/// @param samples  PCM 16-bit mono samples
 /// @param ctx      user context pointer
-using AudioFrameCallback = void(*)(const int16_t* samples, size_t count,
-                                   void* ctx);
+using AudioFrameCallback = void(*)(std::span<const int16_t> samples, void* ctx);
 
 /// Audio front-end + voice detection via esp-sr.
 ///
@@ -88,10 +85,8 @@ private:
     const void* afeHandle_ = nullptr;   ///< esp_afe_sr_iface_t*
     void*       afeData_   = nullptr;   ///< esp_afe_sr_data_t*
 
-    TaskHandle_t feedTask_  = nullptr;
-    TaskHandle_t fetchTask_ = nullptr;
-    bool         feedExtStack_  = false;
-    bool         fetchExtStack_ = false;
+    embed::Task feedTask_;
+    embed::Task fetchTask_;
 
     volatile bool running_       = false;
     bool          hasWakeNet_    = false;

@@ -10,6 +10,7 @@
 #include <lwip/netdb.h>
 #include <arpa/inet.h>
 #include <cstring>
+#include <span>
 #include <sdkconfig.h>
 
 static constexpr char TAG[] = "udp";
@@ -214,18 +215,15 @@ void UdpAudioTransport::startReceive() {
 
     running_ = true;
     constexpr int kStack = CONFIG_EMBED_UDP_AUDIO_RECV_TASK_STACK;
-    auto ret = embed::heap::createPreferPsram(
-        receiveTaskEntry, "udp_audio_rx", kStack, this, 6,
-        reinterpret_cast<TaskHandle_t*>(&recvTask_),
-        &recvExtStack_);
-    if (ret != pdPASS) {
+    recvTask_ = embed::Task::create(
+        receiveTaskEntry, "udp_audio_rx", kStack, this, 6);
+    if (!recvTask_) {
         ESP_LOGE(TAG, "receive task create FAILED (stack=%d)", kStack);
-        recvTask_ = nullptr;
-        recvExtStack_ = false;
+        running_ = false;
         return;
     }
     ESP_LOGI(TAG, "receive task started (stack=%d prefer_psram=%d handle=%p)",
-             kStack, (int)recvExtStack_, recvTask_);
+             kStack, (int)recvTask_.usesPsramStack(), recvTask_.get());
 }
 
 // ── stop ────────────────────────────────────────────────────────────────
@@ -236,10 +234,7 @@ void UdpAudioTransport::stop() {
     if (recvTask_) {
         // Give the task time to exit its loop
         vTaskDelay(pdMS_TO_TICKS(200));
-        embed::heap::deleteTask(
-            static_cast<TaskHandle_t>(recvTask_), recvExtStack_);
-        recvTask_ = nullptr;
-        recvExtStack_ = false;
+        recvTask_.reset();
     }
 
     if (sock_ >= 0) {
@@ -260,14 +255,15 @@ void UdpAudioTransport::stop() {
 
 // ── sendFrame ───────────────────────────────────────────────────────────
 
-void UdpAudioTransport::sendFrame(const uint8_t* payload, size_t len,
-                                  uint8_t flags) {
+void UdpAudioTransport::sendFrame(std::span<const uint8_t> payload, uint8_t flags) {
     if (sock_ < 0 || sessionId_ == 0) return;
 
-    // Build packet: header + payload
+    const size_t len = payload.size();
+    // Build packet: header + payload. Uplink Opus fits kMaxOpusPacket.
+    // Larger packets (rare) still fall back to heap.
     const size_t pktLen = kHeaderSize + len;
-    // Stack-allocate for small frames, heap for large ones
-    uint8_t stackBuf[128];
+    constexpr size_t kMaxOpusPacket = 256;
+    uint8_t stackBuf[kHeaderSize + kMaxOpusPacket];
     uint8_t* buf = (pktLen <= sizeof(stackBuf))
                        ? stackBuf
                        : static_cast<uint8_t*>(embed::heap::mallocPreferPsram(pktLen));
@@ -285,8 +281,8 @@ void UdpAudioTransport::sendFrame(const uint8_t* payload, size_t len,
     buf[7] = 0; // reserved
 
     // Copy payload
-    if (payload && len > 0) {
-        memcpy(buf + kHeaderSize, payload, len);
+    if (!payload.empty()) {
+        memcpy(buf + kHeaderSize, payload.data(), len);
     }
 
     // Send
@@ -323,7 +319,7 @@ void UdpAudioTransport::sendPreRoll(const uint8_t* const* frames,
 
     for (size_t i = 0; i < count; ++i) {
         uint8_t flags = (i == 0) ? kFlagStartOfSpeech : 0;
-        sendFrame(frames[i], lengths[i], flags);
+        sendFrame(std::span<const uint8_t>{frames[i], lengths[i]}, flags);
     }
     ESP_LOGI(TAG, "pre-roll sent: %zu frames", count);
 }
@@ -333,7 +329,10 @@ void UdpAudioTransport::sendPreRoll(const uint8_t* const* frames,
 void UdpAudioTransport::receiveTaskEntry(void* arg) {
     auto* self = static_cast<UdpAudioTransport*>(arg);
     self->receiveLoop();
-    vTaskDelete(nullptr);
+    // stop() owns deletion. Returning from a FreeRTOS task is illegal.
+    for (;;) {
+        vTaskDelay(portMAX_DELAY);
+    }
 }
 
 void UdpAudioTransport::receiveLoop() {
@@ -404,15 +403,16 @@ void UdpAudioTransport::receiveLoop() {
 
         framesReceived_++;
         if (framesReceived_ <= 3) {
-            ESP_LOGI(TAG, "rx first #%u: %zd bytes, seq=%u flags=0x%02x from %s:%u",
+            ESP_LOGI(TAG, "rx first #%u: %zd bytes, seq=%u flags=0x%02x from %s:%u stack_hwm=%u",
                      framesReceived_, n, seq, flags,
-                     inet_ntoa(fromAddr.sin_addr), ntohs(fromAddr.sin_port));
+                     inet_ntoa(fromAddr.sin_addr), ntohs(fromAddr.sin_port),
+                     (unsigned)uxTaskGetStackHighWaterMark(nullptr));
         }
         const uint8_t* payload = rxBuffer_ + kHeaderSize;
         size_t payloadLen = static_cast<size_t>(n) - kHeaderSize;
 
         if (responseCb_) {
-            responseCb_(payload, payloadLen, flags, responseCtx_);
+            responseCb_(std::span<const uint8_t>{payload, payloadLen}, flags, responseCtx_);
         }
     }
 }

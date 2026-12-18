@@ -7,13 +7,14 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
-#include "freertos/semphr.h"
 #include "cJSON.h"
 #include "sdkconfig.h"
 
+#include <array>
 #include <cstring>
 #include <cstdio>
 #include <new>
+#include <span>
 #include <variant>
 
 static constexpr char TAG[] = "session";
@@ -110,11 +111,12 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SRecording>
         // Follow-up: playback task already stopped (drained queue in playbackLoop).
         // Reset flag to ensure clean state.
         playbackRunning_ = false;
-        if (prerollMux_) xSemaphoreTake(prerollMux_, portMAX_DELAY);
-        clearPreroll();
-        prerollFlushed_ = true;
-        sosPending_ = false;
-        if (prerollMux_) xSemaphoreGive(prerollMux_);
+        {
+            embed::LockGuard lock(prerollMux_.get());
+            clearPreroll();
+            prerollFlushed_ = true;
+            sosPending_ = false;
+        }
         ESP_LOGI(TAG, "state: -> Recording (follow-up listening, 30s window)");
     } else {
         ESP_LOGI(TAG, "state: -> Recording");
@@ -132,11 +134,12 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SRecording>
             speechTicks_ = prerollSpeechTicks_;
         }
         // First uplink is the pre-roll (onset + WaitSession gap), not a silent frame.
-        if (prerollMux_) xSemaphoreTake(prerollMux_, portMAX_DELAY);
-        sosPending_ = true;
-        flushPreroll();
-        prerollFlushed_ = true;
-        if (prerollMux_) xSemaphoreGive(prerollMux_);
+        {
+            embed::LockGuard lock(prerollMux_.get());
+            sosPending_ = true;
+            flushPreroll();
+            prerollFlushed_ = true;
+        }
         ESP_LOGI(TAG, "START_OF_SPEECH armed on pre-roll (force=%u ticks, speaking=%d)",
                  kForceCaptureTicks, (int)isSpeaking_);
     }
@@ -148,6 +151,11 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SRecording>
 void SessionManagerService::onStateChanged(const embed::TransitionTo<SPlayback>&) {
     // EvtUiThinking while already playing must not re-drain playPendQ_ / reset gap.
     if (playbackRunning_) {
+        // Listen path arms playback during Recording. Still reset the
+        // Playback timeout counters when the state machine actually enters.
+        playbackTicks_ = 0;
+        lastAudioTick_ = tickCount_;
+        responseAudioStarted_ = false;
         ESP_LOGI(TAG, "Playback re-entry (ui) - no-op, skip drain");
         return;
     }
@@ -170,10 +178,11 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SPlayback>&
     ESP_LOGI(TAG, "state: -> Playback (encode stats: queued=%u sent=%u playQ=%p)",
              micFramesQueued_, micFramesSent_, playPendQ_.get());
 
-    if (prerollMux_) xSemaphoreTake(prerollMux_, portMAX_DELAY);
-    clearPreroll();
-    prerollFlushed_ = false;
-    if (prerollMux_) xSemaphoreGive(prerollMux_);
+    {
+        embed::LockGuard lock(prerollMux_.get());
+        clearPreroll();
+        prerollFlushed_ = false;
+    }
 
     // Disable voice processing during TTS playback (xiaozhi-style).
     // Prevents speaker -> mic feedback from triggering false VAD/speech detection.
@@ -314,39 +323,35 @@ void SessionManagerService::start() {
 
     // Playback queue + buffer pool (replaces ring buffer - FreeRTOS queues
     // are reliable across cores, unlike ring buffers in PSRAM).
-    playPool_ = static_cast<uint8_t*>(
-        heap_caps_calloc(kPlayPoolSize * kPlayBufSize, 1, MALLOC_CAP_SPIRAM));
+    playPool_ = embed::bytes::calloc(kPlayPoolSize * kPlayBufSize);
     playFreeQ_ = embed::Queue::create(kPlayPoolSize, sizeof(uint8_t*));
     playPendQ_ = embed::Queue::create(kPlayPoolSize, sizeof(uint8_t*));
     if (!playPool_ || !playFreeQ_ || !playPendQ_) {
         ESP_LOGE(TAG, "playback queue alloc failed (pool=%p freeQ=%p pendQ=%p)",
-                 playPool_, playFreeQ_.get(), playPendQ_.get());
+                 playPool_.data, playFreeQ_.get(), playPendQ_.get());
         return;
     }
     for (size_t i = 0; i < kPlayPoolSize; ++i) {
-        uint8_t* slot = playPool_ + i * kPlayBufSize;
+        uint8_t* slot = playPool_.data + i * kPlayBufSize;
         xQueueSend(playFreeQ_.get(), &slot, 0);
     }
     ESP_LOGI(TAG, "playback queue: %zu buffers × %zu bytes OK", kPlayPoolSize, kPlayBufSize);
-    micAccum_ = static_cast<uint8_t*>(
-        heap_caps_calloc(1, kUdpFrameBytes, MALLOC_CAP_SPIRAM));
+    micAccum_ = embed::bytes::calloc(kUdpFrameBytes);
     if (!micAccum_) {
         ESP_LOGE(TAG, "mic buffer alloc failed");
         return;
     }
-    prerollBuf_ = static_cast<int16_t*>(
-        heap_caps_calloc(kPrerollSamples, sizeof(int16_t), MALLOC_CAP_SPIRAM));
-    prerollMux_ = xSemaphoreCreateMutex();
-    if (!prerollBuf_ || !prerollMux_) {
-        ESP_LOGE(TAG, "pre-roll alloc failed (buf=%p mux=%p)", prerollBuf_, prerollMux_);
+    prerollStore_ = embed::bytes::calloc(kPrerollSamples * sizeof(int16_t));
+    prerollBuf_ = reinterpret_cast<int16_t*>(prerollStore_.data);
+    if (!prerollMux_.create() || !prerollBuf_) {
+        ESP_LOGE(TAG, "pre-roll alloc failed (buf=%p mux=%p)", prerollBuf_, prerollMux_.get());
         return;
     }
     ESP_LOGI(TAG, "pre-roll ring: %u ms, %zu samples, PSRAM",
              (unsigned)CONFIG_BAR_FACE_PREROLL_MS, kPrerollSamples);
 
     // OPUS encode task: pool of frame buffers + two queues (pool in PSRAM)
-    encodePool_ = static_cast<uint8_t*>(
-        heap_caps_calloc(kEncodePoolSize * kUdpFrameBytes, 1, MALLOC_CAP_SPIRAM));
+    encodePool_ = embed::bytes::calloc(kEncodePoolSize * kUdpFrameBytes);
     if (!encodePool_) {
         ESP_LOGE(TAG, "encode pool alloc failed");
         return;
@@ -359,7 +364,7 @@ void SessionManagerService::start() {
     }
     // Pre-populate free queue with all pool slots
     for (size_t i = 0; i < kEncodePoolSize; ++i) {
-        uint8_t* slot = encodePool_ + i * kUdpFrameBytes;
+        uint8_t* slot = encodePool_.data + i * kUdpFrameBytes;
         xQueueSend(encodeFreeQ_.get(), &slot, 0);
     }
     ESP_LOGI(TAG, "heap after encode pool: %u bytes free",
@@ -374,8 +379,8 @@ void SessionManagerService::start() {
         .arg      = this,
         .name     = "session_tick",
     };
-    esp_timer_create(&timerArgs, &tickTimer_);
-    esp_timer_start_periodic(tickTimer_, 20 * 1000); // 20ms
+    tickTimer_.create(timerArgs);
+    tickTimer_.startPeriodic(20 * 1000); // 20ms
 
     ESP_LOGI(TAG, "heap after playback queue: %u bytes free",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
@@ -400,11 +405,7 @@ void SessionManagerService::start() {
 }
 
 void SessionManagerService::stop() {
-    if (tickTimer_) {
-        esp_timer_stop(tickTimer_);
-        esp_timer_delete(tickTimer_);
-        tickTimer_ = nullptr;
-    }
+    tickTimer_.reset();
 
     displayTaskRunning_ = false;
     if (displayTask_) {
@@ -427,7 +428,7 @@ void SessionManagerService::stop() {
         playPendQ_.reset();
     }
     playFreeQ_.reset();
-    heap_caps_free(playPool_); playPool_ = nullptr;
+    playPool_.free();
 
     // Drain encode queue
     if (encodePendQ_) {
@@ -441,16 +442,14 @@ void SessionManagerService::stop() {
     opus_.destroy();
 
     // Cleanup PSRAM buffers
-    heap_caps_free(encodePool_); encodePool_ = nullptr;
+    encodePool_.free();
     encodeFreeQ_.reset();
     encodePendQ_.reset();
 
-    heap_caps_free(micAccum_); micAccum_ = nullptr;
-    heap_caps_free(prerollBuf_); prerollBuf_ = nullptr;
-    if (prerollMux_) {
-        vSemaphoreDelete(prerollMux_);
-        prerollMux_ = nullptr;
-    }
+    micAccum_.free();
+    prerollStore_.free();
+    prerollBuf_ = nullptr;
+    prerollMux_.reset();
 
     if (voice_) {
         voice_->setAudioFrameCallback(nullptr, this);  // clear only this service's callback
@@ -483,7 +482,7 @@ void SessionManagerService::onAttributeUpdate(
     auto* self = static_cast<SessionManagerService*>(ctx);
     if (self) {
         const auto view = msg.payload.view();
-        self->handleAttrUpdate(std::string(view).c_str());
+        self->handleAttrUpdate(view);
         // AttributeUpdate payload is owned by signal consumer.
         const_cast<embed::payload_ref&>(msg.payload).free();
     }
@@ -651,7 +650,7 @@ void SessionManagerService::handleSessionStart(
 
     if (downlinkOnly) {
         // Core voice message: hello packet → Playback (onStateChanged arms play).
-        udp_.sendFrame(nullptr, 0, 0);
+        udp_.sendFrame({}, 0);
         this->handle(EvtDownlinkStart{});
     } else {
         // Listen path: allow downlink while Recording; SM → Recording.
@@ -675,10 +674,10 @@ void SessionManagerService::handleSessionStop(
     goIdle();
 }
 
-void SessionManagerService::handleAttrUpdate(const char* json) {
-    if (!json || json[0] == '\0') return;
+void SessionManagerService::handleAttrUpdate(std::string_view json) {
+    if (json.empty()) return;
 
-    cJSON* root = cJSON_Parse(json);
+    cJSON* root = cJSON_ParseWithLength(json.data(), json.size());
     if (!root) {
         ESP_LOGW(TAG, "attr JSON parse failed");
         return;
@@ -820,7 +819,10 @@ void SessionManagerService::requestDisplayAsset(const char* asset) {
 void SessionManagerService::displayTaskEntry(void* arg) {
     auto* self = static_cast<SessionManagerService*>(arg);
     self->displayTaskLoop();
-    vTaskDelete(nullptr);
+    // stop() owns deletion via displayTask_.reset().
+    for (;;) {
+        vTaskDelay(portMAX_DELAY);
+    }
 }
 
 void SessionManagerService::displayTaskLoop() {
@@ -838,8 +840,7 @@ void SessionManagerService::displayTaskLoop() {
 
 // ── Mic audio -> UDP ────────────────────────────────────────────────────
 
-void SessionManagerService::onMicAudioFrame(const int16_t* samples,
-                                             size_t count, void* ctx) {
+void SessionManagerService::onMicAudioFrame(std::span<const int16_t> samples, void* ctx) {
     auto* self = static_cast<SessionManagerService*>(ctx);
     if (!self) return;
 
@@ -849,24 +850,27 @@ void SessionManagerService::onMicAudioFrame(const int16_t* samples,
     // word onset and the MQTT/RPC gap survive until Recording starts.
 
     if (!self->prerollMux_) return;
-    xSemaphoreTake(self->prerollMux_, portMAX_DELAY);
-    const bool recording = std::holds_alternative<SRecording*>(self->getCurrentState());
-    // Until the Recording entry flush finishes, live frames stay in the ring
-    // so the onset is sent before anything captured after the RPC.
-    const bool hold = !recording || !self->prerollFlushed_;
-    if (hold) {
-        self->pushPreroll(samples, count);
+    bool live = false;
+    {
+        embed::LockGuard lock(self->prerollMux_.get());
+        const bool recording = std::holds_alternative<SRecording*>(self->getCurrentState());
+        // Until the Recording entry flush finishes, live frames stay in the ring
+        // so the onset is sent before anything captured after the RPC.
+        const bool hold = !recording || !self->prerollFlushed_.load();
+        if (hold) {
+            self->pushPreroll(samples);
+        }
+        live = recording && self->prerollFlushed_.load();
     }
-    const bool live = recording && self->prerollFlushed_;
-    xSemaphoreGive(self->prerollMux_);
 
     if (live) {
-        self->processMicFrame(samples, count);
+        self->processMicFrame(samples);
     }
 }
 
-void SessionManagerService::processMicFrame(const int16_t* samples,
-                                             size_t count) {
+void SessionManagerService::processMicFrame(std::span<const int16_t> samples) {
+    const int16_t* samplePtr = samples.data();
+    const size_t count = samples.size();
     // NOTE: runs in vd_feed task context - NO OPUS encoding here.
     // VAD-gated send. EOS is armed only after sustained silence (tick), not on
     // every short VAD dip - otherwise continuous talk dies mid-utterance.
@@ -892,14 +896,14 @@ void SessionManagerService::processMicFrame(const int16_t* samples,
         return;
     }
 
-    const auto* bytes = reinterpret_cast<const uint8_t*>(samples);
+    const auto* bytes = reinterpret_cast<const uint8_t*>(samplePtr);
     size_t bytesLeft = count * sizeof(int16_t);
     size_t offset = 0;
 
     while (bytesLeft > 0) {
         size_t space = kUdpFrameBytes - micAccumLen_;
         size_t copy  = (bytesLeft < space) ? bytesLeft : space;
-        memcpy(micAccum_ + micAccumLen_, bytes + offset, copy);
+        memcpy(micAccum_.data + micAccumLen_, bytes + offset, copy);
         micAccumLen_ += copy;
         offset       += copy;
         bytesLeft    -= copy;
@@ -920,7 +924,7 @@ void SessionManagerService::processMicFrame(const int16_t* samples,
                 }
             }
 
-            if (!queueMicFrame(micAccum_, flags)) {
+            if (!queueMicFrame(micAccum_.data, flags)) {
                 micAccumLen_ = 0;
                 return;
             }
@@ -933,7 +937,9 @@ void SessionManagerService::processMicFrame(const int16_t* samples,
     }
 }
 
-void SessionManagerService::pushPreroll(const int16_t* samples, size_t count) {
+void SessionManagerService::pushPreroll(std::span<const int16_t> samplesIn) {
+    const int16_t* samples = samplesIn.data();
+    size_t count = samplesIn.size();
     if (!prerollBuf_ || !samples || count == 0) return;
     if (count > kPrerollSamples) {
         samples += count - kPrerollSamples;
@@ -1026,9 +1032,9 @@ void SessionManagerService::flushPreroll() {
         size_t left = prerollCount_;
         size_t first = kPrerollSamples - read;
         if (first > left) first = left;
-        memcpy(micAccum_, prerollBuf_ + read, first * sizeof(int16_t));
+        memcpy(micAccum_.data, prerollBuf_ + read, first * sizeof(int16_t));
         if (left > first) {
-            memcpy(micAccum_ + first * sizeof(int16_t), prerollBuf_,
+            memcpy(micAccum_.data + first * sizeof(int16_t), prerollBuf_,
                    (left - first) * sizeof(int16_t));
         }
         micAccumLen_ = left * sizeof(int16_t);
@@ -1040,23 +1046,23 @@ void SessionManagerService::flushPreroll() {
              frames, (unsigned)((held * 1000u) / 16000u), (unsigned)micAccumLen_);
 }
 
-void SessionManagerService::sendMicFrame(const uint8_t* payload, size_t len,
-                                          uint8_t flags) {
+void SessionManagerService::sendMicFrame(std::span<const uint8_t> payload, uint8_t flags) {
     if (!udp_.isOpen()) return;
-    udp_.sendFrame(payload, len, flags);
+    udp_.sendFrame(payload, flags);
 }
 
 // ── UDP response -> speaker ─────────────────────────────────────────────
 
-void SessionManagerService::onResponseFrame(const uint8_t* payload,
-                                             size_t len, uint8_t flags,
-                                             void* ctx) {
+void SessionManagerService::onResponseFrame(std::span<const uint8_t> payload,
+                                             uint8_t flags, void* ctx) {
     auto* self = static_cast<SessionManagerService*>(ctx);
     if (!self) return;
 
     self->responseFrames_++;
+    const uint8_t* payloadPtr = payload.data();
+    const size_t len = payload.size();
 
-    if (payload && len > 0) {
+    if (!payload.empty()) {
         if (!self->responseAudioStarted_) {
             ESP_LOGI(TAG, "=== RESPONSE AUDIO: first real frame %zu bytes, flags=0x%02x (after %u empty) ===",
                      len, flags, self->responseFrames_ - 1);
@@ -1080,7 +1086,7 @@ void SessionManagerService::onResponseFrame(const uint8_t* payload,
     // Write raw OPUS packet to playback queue for playback task to decode.
     // Format: [uint16_t opusLen][opusLen bytes] in a pooled buffer.
     // Empty keepalives (len==0) must not refresh the gap timer.
-    if (payload && len > 0) {
+    if (payloadPtr && len > 0) {
         if (!self->playFreeQ_ || !self->playPendQ_) {
             if (self->responseFrames_ <= 3) {
                 ESP_LOGE(TAG, "playback queues not initialized!");
@@ -1095,7 +1101,7 @@ void SessionManagerService::onResponseFrame(const uint8_t* payload,
                 if (xQueueReceive(self->playFreeQ_.get(), &buf, 0) == pdTRUE && buf) {
                     uint16_t opusLen = static_cast<uint16_t>(len);
                     memcpy(buf, &opusLen, sizeof(opusLen));
-                    memcpy(buf + sizeof(opusLen), payload, len);
+                    memcpy(buf + sizeof(opusLen), payloadPtr, len);
                     if (xQueueSend(self->playPendQ_.get(), &buf, 0) != pdTRUE) {
                         xQueueSend(self->playFreeQ_.get(), &buf, 0);  // return to pool
                         self->ringBufDrops_++;
@@ -1294,19 +1300,20 @@ void SessionManagerService::encodeTaskEntry(void* arg) {
 }
 
 void SessionManagerService::encodeLoop() {
-    uint8_t opusBuf[OpusCodec::kMaxPacketSize];
+    std::array<uint8_t, OpusCodec::kMaxPacketSize> opusBuf{};
 
     while (true) {
         EncodeFrameMsg msg;
         if (xQueueReceive(encodePendQ_.get(), &msg, pdMS_TO_TICKS(200)) == pdTRUE) {
             if (msg.buf) {
                 int encLen = opus_.encode(
-                    reinterpret_cast<const int16_t*>(msg.buf),
-                    static_cast<int>(kUdpFrameSamples),
-                    opusBuf, sizeof(opusBuf));
+                    std::span<const int16_t>{
+                        reinterpret_cast<const int16_t*>(msg.buf), kUdpFrameSamples},
+                    opusBuf);
                 xQueueSend(encodeFreeQ_.get(), &msg.buf, 0);
                 if (encLen > 0) {
-                    sendMicFrame(opusBuf, static_cast<size_t>(encLen), msg.flags);
+                    sendMicFrame(std::span<const uint8_t>{opusBuf.data(), static_cast<size_t>(encLen)},
+                                 msg.flags);
                     micFramesSent_++;
                     if (micFramesSent_ <= 3 || micFramesSent_ % 50 == 0) {
                         ESP_LOGI(TAG, "encode #%u: opus=%d bytes, flags=0x%02x, stack_hwm=%u",
@@ -1350,7 +1357,7 @@ void SessionManagerService::playbackTaskEntry(void* arg) {
 }
 
 void SessionManagerService::playbackLoop() {
-    int16_t pcm[kUdpFrameSamples];
+    std::array<int16_t, kUdpFrameSamples> pcm{};
     bool wasRunning = false;
     uint32_t loopIterCount = 0;
     uint32_t emptyRecvCount = 0;
@@ -1374,8 +1381,8 @@ void SessionManagerService::playbackLoop() {
                 if (opusLen > 0) {
                     uint32_t t0 = xTaskGetTickCount();
                     int decSamples = opus_.decode(
-                        buf + sizeof(opusLen), static_cast<int>(opusLen),
-                        pcm, static_cast<int>(kUdpFrameSamples));
+                        std::span<const uint8_t>{buf + sizeof(opusLen), opusLen},
+                        pcm);
                     uint32_t t1 = xTaskGetTickCount();
                     decodeCount_++;
                     if (decSamples > 0) {
@@ -1386,7 +1393,7 @@ void SessionManagerService::playbackLoop() {
                                      (unsigned)uxTaskGetStackHighWaterMark(nullptr));
                         }
                         if (audioBus_ && audioBus_->isReady()) {
-                            bool ok = audioBus_->play(pcm, static_cast<size_t>(decSamples));
+                            bool ok = audioBus_->play(pcm.data(), static_cast<size_t>(decSamples));
                             uint32_t t2 = xTaskGetTickCount();
                             playCount_++;
                             if (playCount_ <= 5 || playCount_ % 10 == 0) {

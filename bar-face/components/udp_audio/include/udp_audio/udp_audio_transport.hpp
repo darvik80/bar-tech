@@ -1,7 +1,10 @@
 #pragma once
 
+#include "embed/rtos.hpp"
+
 #include <cstdint>
 #include <cstddef>
+#include <span>
 #include <lwip/sockets.h>
 
 namespace embed::audio {
@@ -30,10 +33,9 @@ constexpr size_t kHeaderSize = 8;
 // ── Callback types ─────────────────────────────────────────────────────
 
 /// Called for each incoming audio frame from the server.
-/// @param payload  pointer to audio data (after header)
-/// @param len      payload length in bytes
+/// @param payload  audio data after the header
 /// @param flags    protocol flags from the header
-using ResponseCallback = void(*)(const uint8_t* payload, size_t len,
+using ResponseCallback = void(*)(std::span<const uint8_t> payload,
                                  uint8_t flags, void* ctx);
 
 // ── UdpAudioTransport ──────────────────────────────────────────────────
@@ -71,10 +73,9 @@ public:
     void stop();
 
     /// Send one audio frame to the server.
-    /// @param payload  audio data (e.g. raw PCM16 bytes)
-    /// @param len      payload length in bytes
+    /// @param payload  audio data (e.g. Opus packet)
     /// @param flags    protocol flag bits (kFlagStartOfSpeech, etc.)
-    void sendFrame(const uint8_t* payload, size_t len, uint8_t flags = 0);
+    void sendFrame(std::span<const uint8_t> payload, uint8_t flags = 0);
 
     /// Send pre-roll frames with START_OF_SPEECH on the first frame.
     void sendPreRoll(const uint8_t* const* frames, const size_t* lengths,
@@ -117,8 +118,7 @@ private:
     struct sockaddr_in serverAddr_ {};
 
     // Receive task
-    void*       recvTask_    = nullptr;   ///< TaskHandle_t
-    bool        recvExtStack_ = false;
+    embed::Task recvTask_;
     volatile bool running_   = false;
 
     // Receive buffer (PSRAM when CONFIG_EMBED_PREFER_PSRAM + SPIRAM)

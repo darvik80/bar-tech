@@ -4,8 +4,8 @@
 #include "display/display_service.hpp"
 #include "embed/heap.hpp"
 #include "embed/registry.hpp"
+#include "embed_core/button_service.hpp"
 
-#include "driver/gpio.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -23,17 +23,10 @@ namespace {
 constexpr char TAG[] = "vol.btn";
 
 // LC-S3-WIFI-1.54TFT / embed-ai-assistant: active-low to GND, internal pull-up.
-constexpr gpio_num_t kVolUpGpio   = GPIO_NUM_40;
-constexpr gpio_num_t kVolDownGpio = GPIO_NUM_39;
-constexpr int        kVolStep     = 8;
-constexpr int        kDebounceMs  = 40;
-constexpr int        kPollMs      = 20;
-constexpr int        kRepeatMs    = 280;
-constexpr int        kOverlayMs   = 1800;
-
-bool pressed(gpio_num_t pin) {
-    return gpio_get_level(pin) == 0;
-}
+constexpr uint8_t kVolUpId   = kBarFaceVolUpId;
+constexpr uint8_t kVolDownId = kBarFaceVolDownId;
+constexpr int     kVolStep   = 8;
+constexpr int     kOverlayMs = 1800;
 
 constexpr uint16_t rgb(uint8_t r, uint8_t g, uint8_t b) {
     return static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
@@ -294,50 +287,22 @@ void applyStep(int delta) {
     showVolumeUi(bus->dacVolume());
 }
 
-void handleEdge(gpio_num_t pin, bool& wasDown, TickType_t& nextRepeat, int delta) {
-    const bool down = pressed(pin);
-    const TickType_t now = xTaskGetTickCount();
-    if (down && !wasDown) {
-        vTaskDelay(pdMS_TO_TICKS(kDebounceMs));
-        if (!pressed(pin)) {
-            return;
-        }
-        applyStep(delta);
-        nextRepeat = now + pdMS_TO_TICKS(kRepeatMs);
-        wasDown = true;
+void onButton(const embed::ButtonEvent& event, void*) {
+    if (event.action == embed::ButtonAction::Release) {
         return;
     }
-    if (down && wasDown && now >= nextRepeat) {
-        applyStep(delta);
-        nextRepeat = now + pdMS_TO_TICKS(kRepeatMs);
-        return;
-    }
-    if (!down) {
-        wasDown = false;
+    if (event.id == kVolUpId) {
+        applyStep(kVolStep);
+    } else if (event.id == kVolDownId) {
+        applyStep(-kVolStep);
     }
 }
 
-void volumeButtonTask(void*) {
-    bool upDown = false;
-    bool dnDown = false;
-    TickType_t upNext = 0;
-    TickType_t dnNext = 0;
-
-    ESP_LOGI(TAG, "poll VOL+ = GPIO%d, VOL- = GPIO%d",
-             static_cast<int>(kVolUpGpio), static_cast<int>(kVolDownGpio));
-
-    for (;;) {
-        handleEdge(kVolUpGpio, upDown, upNext, kVolStep);
-        handleEdge(kVolDownGpio, dnDown, dnNext, -kVolStep);
-
-        const TickType_t now = xTaskGetTickCount();
-        const TickType_t until = g_overlayUntil.load();
-        if (until != 0 && now >= until) {
-            g_overlayUntil.store(0);
-            g_needRestore.store(true);
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(kPollMs));
+void volumeUiPollImpl() {
+    const TickType_t until = g_overlayUntil.load();
+    if (until != 0 && xTaskGetTickCount() >= until) {
+        g_overlayUntil.store(0);
+        g_needRestore.store(true);
     }
 }
 
@@ -351,15 +316,16 @@ void showVolumeUiImpl(uint8_t dacVolume) {
 }
 
 void startVolumeButtonsImpl() {
-    gpio_config_t cfg{};
-    cfg.pin_bit_mask = (1ULL << kVolUpGpio) | (1ULL << kVolDownGpio);
-    cfg.mode         = GPIO_MODE_INPUT;
-    cfg.pull_up_en   = GPIO_PULLUP_ENABLE;
-    cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
-    cfg.intr_type    = GPIO_INTR_DISABLE;
-    ESP_ERROR_CHECK(gpio_config(&cfg));
-
-    xTaskCreate(volumeButtonTask, "vol_btn", 4096, nullptr, 5, nullptr);
+    auto* buttons = embed::ServiceRegistry::instance()
+                        .getService<embed::ButtonService>();
+    if (!buttons) {
+        ESP_LOGE(TAG, "ButtonService missing");
+        return;
+    }
+    static embed::Slot<embed::ButtonEvent> slot{onButton, nullptr};
+    slot.connect(buttons->onEvent);
+    ESP_LOGI(TAG, "VOL+ id=%u, VOL- id=%u",
+             static_cast<unsigned>(kVolUpId), static_cast<unsigned>(kVolDownId));
 }
 
 } // namespace
@@ -375,6 +341,10 @@ bool volumeUiBlocking() {
 
 bool volumeUiTakeRestore() {
     return g_needRestore.exchange(false);
+}
+
+void volumeUiPoll() {
+    volumeUiPollImpl();
 }
 
 void startVolumeButtons() {

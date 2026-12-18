@@ -52,8 +52,9 @@ void VoiceDetectionService::feedTaskEntry(void* arg) {
         embed::heap::mallocPreferPsram(static_cast<size_t>(bufBytes)));
     if (!buff) {
         ESP_LOGE(TAG, "feed buffer alloc failed (%d bytes)", bufBytes);
-        vTaskDelete(nullptr);
-        return;
+        for (;;) {
+            vTaskDelay(portMAX_DELAY);
+        }
     }
 
     ESP_LOGI(TAG, "feed task started (chunk=%d ch=%d, prefer_psram=%d)",
@@ -99,6 +100,11 @@ void VoiceDetectionService::fetchTaskEntry(void* arg) {
         }
 
         ctx->self->frameIndex_++;
+        if (ctx->self->frameIndex_ == 1 || ctx->self->frameIndex_ % 250 == 0) {
+            ESP_LOGI(TAG, "vd_fetch stack_hwm=%u frame=%u",
+                     (unsigned)uxTaskGetStackHighWaterMark(nullptr),
+                     (unsigned)ctx->self->frameIndex_);
+        }
 
         // AFE-processed PCM (NS) -> uplink callbacks. data_size is bytes.
         if (res->data && res->data_size > 0) {
@@ -138,7 +144,7 @@ void VoiceDetectionService::fetchTaskEntry(void* arg) {
             for (int i = 0; i < VoiceDetectionService::kMaxAudioFrameCallbacks; i++) {
                 auto& entry = ctx->self->audioFrameCbs_[i];
                 if (entry.cb) {
-                    entry.cb(res->data, nSamples, entry.ctx);
+                    entry.cb(std::span<const int16_t>{res->data, nSamples}, entry.ctx);
                 }
             }
         }
@@ -293,24 +299,22 @@ void VoiceDetectionService::start() {
     ctx.feedChunkSize = feedChunkSize;
     ctx.feedNch       = feedNch;
 
-    if (embed::heap::createPinnedPreferPsram(
-            feedTaskEntry, "vd_feed",
-            CONFIG_EMBED_VOICE_DETECTION_FEED_TASK_STACK,
-            &ctx, 5, &feedTask_, 1, &feedExtStack_) != pdPASS) {
+    feedTask_ = embed::Task::createPinned(
+        feedTaskEntry, "vd_feed",
+        CONFIG_EMBED_VOICE_DETECTION_FEED_TASK_STACK,
+        &ctx, 5, 1);
+    if (!feedTask_) {
         ESP_LOGE(TAG, "feed task create failed");
-        feedTask_ = nullptr;
-        feedExtStack_ = false;
         stop();
         return;
     }
 
-    if (embed::heap::createPinnedPreferPsram(
-            fetchTaskEntry, "vd_fetch",
-            CONFIG_EMBED_VOICE_DETECTION_FETCH_TASK_STACK,
-            &ctx, 5, &fetchTask_, 0, &fetchExtStack_) != pdPASS) {
+    fetchTask_ = embed::Task::createPinned(
+        fetchTaskEntry, "vd_fetch",
+        CONFIG_EMBED_VOICE_DETECTION_FETCH_TASK_STACK,
+        &ctx, 5, 0);
+    if (!fetchTask_) {
         ESP_LOGE(TAG, "fetch task create failed");
-        fetchTask_ = nullptr;
-        fetchExtStack_ = false;
         stop();
         return;
     }
@@ -320,7 +324,6 @@ void VoiceDetectionService::start() {
 #if defined(CONFIG_EMBED_VOICE_DETECTION_ENABLE_MN) && CONFIG_EMBED_VOICE_DETECTION_ENABLE_MN
     // FST build in esp_mn_commands_update() overflows main-task stack
     // (StoreProhibited in RTC). Run once on a fat dedicated stack.
-    static bool s_mnExtStack = false;
     struct MnInitArg {
         VoiceDetectionService* self;
         srmodel_list_t*        models;
@@ -366,21 +369,21 @@ void VoiceDetectionService::start() {
                          "MultiNet not available - command-word detection disabled");
             }
             xSemaphoreGive(a->done);
-            embed::heap::deleteSelf(s_mnExtStack);
+            for (;;) {
+                vTaskDelay(portMAX_DELAY);
+            }
         };
-        TaskHandle_t mnTask = nullptr;
-        if (embed::heap::createPreferPsram(
-                mnInitTask, "vd_mn_init", 32768, &mnArg, 5, &mnTask,
-                &s_mnExtStack) != pdPASS) {
+        embed::Task mnTask = embed::Task::create(
+            mnInitTask, "vd_mn_init", 32768, &mnArg, 5);
+        if (!mnTask) {
             ESP_LOGE(TAG, "MultiNet init task create failed");
             vSemaphoreDelete(mnArg.done);
         } else if (xSemaphoreTake(mnArg.done, pdMS_TO_TICKS(15000)) != pdTRUE) {
             ESP_LOGE(TAG, "MultiNet init timed out");
-            if (mnTask) {
-                embed::heap::deleteTask(mnTask, s_mnExtStack);
-            }
+            mnTask.reset();
             vSemaphoreDelete(mnArg.done);
         } else {
+            mnTask.reset();
             vSemaphoreDelete(mnArg.done);
         }
     }
@@ -402,16 +405,8 @@ void VoiceDetectionService::stop() {
     // Give tasks time to exit their loops.
     vTaskDelay(pdMS_TO_TICKS(200));
 
-    if (feedTask_) {
-        embed::heap::deleteTask(feedTask_, feedExtStack_);
-        feedTask_ = nullptr;
-        feedExtStack_ = false;
-    }
-    if (fetchTask_) {
-        embed::heap::deleteTask(fetchTask_, fetchExtStack_);
-        fetchTask_ = nullptr;
-        fetchExtStack_ = false;
-    }
+    feedTask_.reset();
+    fetchTask_.reset();
 
     if (afeData_ && afeHandle_) {
         static_cast<const esp_afe_sr_iface_t*>(afeHandle_)->destroy(

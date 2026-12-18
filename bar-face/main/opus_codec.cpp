@@ -71,22 +71,22 @@ void OpusCodec::destroy() {
     }
 }
 
-int OpusCodec::encode(const int16_t* pcm, int frameSize,
-                      uint8_t* outBuf, int maxOutLen) {
-    if (!encoder_ || !pcm || !outBuf || frameSize <= 0 || maxOutLen <= 0) {
+int OpusCodec::encode(std::span<const int16_t> pcm, std::span<uint8_t> out) {
+    if (!encoder_ || pcm.empty() || out.empty()) {
         return -1;
     }
     return opus_encode(static_cast<OpusEncoder*>(encoder_),
-                       pcm, frameSize, outBuf, maxOutLen);
+                       pcm.data(), static_cast<int>(pcm.size()),
+                       out.data(), static_cast<opus_int32>(out.size()));
 }
 
-int OpusCodec::decode(const uint8_t* data, int len,
-                      int16_t* pcm, int frameSize) {
-    if (!decoder_ || !data || !pcm || len <= 0 || frameSize <= 0) {
+int OpusCodec::decode(std::span<const uint8_t> data, std::span<int16_t> pcm) {
+    if (!decoder_ || data.empty() || pcm.empty()) {
         return -1;
     }
     return opus_decode(static_cast<OpusDecoder*>(decoder_),
-                       data, len, pcm, frameSize, 0);
+                       data.data(), static_cast<opus_int32>(data.size()),
+                       pcm.data(), static_cast<int>(pcm.size()), 0);
 }
 
 } // namespace embed::audio

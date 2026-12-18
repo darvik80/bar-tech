@@ -1,6 +1,7 @@
 #include "wav_play.hpp"
 
 #include "audio_bus/audio_bus_service.hpp"
+#include "embed/bytes.hpp"
 #include "embed/heap.hpp"
 
 #include "esp_heap_caps.h"
@@ -40,8 +41,10 @@ const uint8_t* profileSpeakWav(size_t* outSize) {
 #endif
 }
 
-bool playWavOnBus(embed::audio::AudioBusService* bus, const uint8_t* data, size_t size) {
-    if (!bus || !bus->isReady() || !data || size < 44) {
+bool playWavOnBus(embed::audio::AudioBusService* bus, std::span<const uint8_t> wav) {
+    const uint8_t* data = wav.data();
+    const size_t size = wav.size();
+    if (!bus || !bus->isReady() || wav.empty() || size < 44) {
         ESP_LOGW(TAG, "bus/wav not ready");
         return false;
     }
@@ -98,12 +101,12 @@ bool playWavOnBus(embed::audio::AudioBusService* bus, const uint8_t* data, size_
     if (bytesPerFrame == 0 || pcmLen < bytesPerFrame) return false;
     const size_t srcFrames = pcmLen / bytesPerFrame;
 
-    auto* mono = static_cast<int16_t*>(
-        embed::heap::mallocPreferPsram(srcFrames * sizeof(int16_t)));
-    if (!mono) {
+    embed::bytes monoStore = embed::bytes::alloc(srcFrames * sizeof(int16_t));
+    if (!monoStore) {
         ESP_LOGE(TAG, "OOM src frames=%u", static_cast<unsigned>(srcFrames));
         return false;
     }
+    auto* mono = reinterpret_cast<int16_t*>(monoStore.data);
 
     for (size_t i = 0; i < srcFrames; ++i) {
         const uint8_t* fr = pcm + i * bytesPerFrame;
@@ -127,23 +130,21 @@ bool playWavOnBus(embed::audio::AudioBusService* bus, const uint8_t* data, size_
     const int dstRate = bus->sampleRate();
     int16_t*  out     = mono;
     size_t    outN    = srcFrames;
-    int16_t*  resampled = nullptr;
+    embed::bytes resampleStore;
 
     if (static_cast<int>(sampleRate) != dstRate) {
         outN = static_cast<size_t>(
             (static_cast<uint64_t>(srcFrames) * static_cast<uint32_t>(dstRate)) /
             sampleRate);
         if (outN == 0) {
-            embed::heap::free(mono);
             return false;
         }
-        resampled = static_cast<int16_t*>(
-            embed::heap::mallocPreferPsram(outN * sizeof(int16_t)));
-        if (!resampled) {
-            embed::heap::free(mono);
+        resampleStore = embed::bytes::alloc(outN * sizeof(int16_t));
+        if (!resampleStore) {
             ESP_LOGE(TAG, "OOM resample %u", static_cast<unsigned>(outN));
             return false;
         }
+        auto* resampled = reinterpret_cast<int16_t*>(resampleStore.data);
         for (size_t i = 0; i < outN; ++i) {
             const double srcPos =
                 static_cast<double>(i) * static_cast<double>(sampleRate) /
@@ -156,7 +157,7 @@ bool playWavOnBus(embed::audio::AudioBusService* bus, const uint8_t* data, size_
             resampled[i] = static_cast<int16_t>(v);
         }
         out = resampled;
-        embed::heap::free(mono);
+        monoStore.free();
         mono = nullptr;
     }
 
@@ -171,8 +172,6 @@ bool playWavOnBus(embed::audio::AudioBusService* bus, const uint8_t* data, size_
         ok = bus->play(out + i, n);
     }
 
-    if (resampled) embed::heap::free(resampled);
-    if (mono) embed::heap::free(mono);
     return ok;
 }
 
@@ -184,5 +183,5 @@ bool playProfileSpeakOnBus(embed::audio::AudioBusService* bus) {
 #else
     ESP_LOGI(TAG, "barmen-speak.wav (%u bytes)", static_cast<unsigned>(n));
 #endif
-    return playWavOnBus(bus, data, n);
+    return playWavOnBus(bus, std::span<const uint8_t>{data, n});
 }

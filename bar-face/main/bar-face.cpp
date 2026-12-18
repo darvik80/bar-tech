@@ -7,6 +7,7 @@
 #include "embed_core/nvs_store.hpp"
 #include "embed_core/device_settings.hpp"
 #include "embed_core/firmware_slot.hpp"
+#include "embed_core/button_service.hpp"
 #include "cogitor_iot/cogitor_iot.hpp"
 #include "cogitor_iot/mqtt_transport.hpp"
 #include "cogitor_iot/rpc_registry.hpp"
@@ -224,6 +225,9 @@ extern "C" void app_main() {
 #if defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
     // ES8311 duplex - speaker + mic
     registry.createService<embed::audio::AudioBusService>();
+    auto* buttons = registry.createService<embed::ButtonService>();
+    buttons->add(kBarFaceVolUpId, kBarFaceVolUpGpio);
+    buttons->add(kBarFaceVolDownId, kBarFaceVolDownGpio);
 #endif
     // Monitor - logs WiFi, MQTT, metrics
     registry.createService<MonitorService>();
@@ -299,6 +303,7 @@ extern "C" void app_main() {
         TickType_t holdUntil = xTaskGetTickCount() + pdMS_TO_TICKS(5'000);
         while (xTaskGetTickCount() < holdUntil) {
 #if defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
+            volumeUiPoll();
             if (volumeUiBlocking()) {
                 holdUntil = xTaskGetTickCount() + pdMS_TO_TICKS(5'000);
                 vTaskDelay(pdMS_TO_TICKS(40));

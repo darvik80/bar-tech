@@ -11,11 +11,11 @@
 #include "opus_codec.hpp"
 
 #include "sdkconfig.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/semphr.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstddef>
+#include <span>
 #include <string_view>
 
 // Fallbacks if voice menu disabled / old sdkconfig without new symbols.
@@ -165,11 +165,11 @@ private:
 
     // ── Audio frame callback (from VoiceDetectionService feed task) ────
 
-    static void onMicAudioFrame(const int16_t* samples, size_t count, void* ctx);
+    static void onMicAudioFrame(std::span<const int16_t> samples, void* ctx);
 
     // ── UDP response callback ──────────────────────────────────────────
 
-    static void onResponseFrame(const uint8_t* payload, size_t len,
+    static void onResponseFrame(std::span<const uint8_t> payload,
                                 uint8_t flags, void* ctx);
 
     // ── RPC handler ────────────────────────────────────────────────────
@@ -192,7 +192,7 @@ private:
     void requestSessionFromIdle(const char* reason);
     void handleSessionStart(const cogitor::iot::RpcParams& params);
     void handleSessionStop(const cogitor::iot::RpcParams& params);
-    void handleAttrUpdate(const char* json);
+    void handleAttrUpdate(std::string_view json);
 
     /// Transition + cleanup (UDP, playback, pre-roll).
     /// @param force If true, skip the "let playback finish" check (used by playback task itself).
@@ -204,9 +204,9 @@ private:
 
     // ── Mic audio -> UDP forwarding ─────────────────────────────────────
 
-    void processMicFrame(const int16_t* samples, size_t count);
-    void sendMicFrame(const uint8_t* payload, size_t len, uint8_t flags);
-    void pushPreroll(const int16_t* samples, size_t count);
+    void processMicFrame(std::span<const int16_t> samples);
+    void sendMicFrame(std::span<const uint8_t> payload, uint8_t flags);
+    void pushPreroll(std::span<const int16_t> samples);
     void clearPreroll();
     /// Queue buffered PCM as the first uplink. Caller holds prerollMux_.
     void flushPreroll();
@@ -255,8 +255,6 @@ private:
     OpusCodec         opus_;
 
     // ── State ──────────────────────────────────────────────────────────
-
-    portMUX_TYPE lock_ = portMUX_INITIALIZER_UNLOCKED;
 
     // Session params (from RPC start)
     uint32_t udpSessionId_ = 0;
@@ -331,7 +329,7 @@ private:
 
     // ── OPUS codec task state ─────────────────────────────────────────
 
-    uint8_t* encodePool_       = nullptr;  ///< kEncodePoolSize × kUdpFrameBytes
+    embed::bytes encodePool_;              ///< kEncodePoolSize × kUdpFrameBytes
     embed::Queue encodeFreeQ_;             ///< available pool buffers
     embed::Queue encodePendQ_;             ///< frames to encode
     embed::Task  encodeTask_;              ///< OPUS encode task
@@ -342,16 +340,16 @@ private:
     static constexpr size_t kPlayPoolSize  = 64;    ///< max buffered playback frames
     static constexpr size_t kPlayBufSize   = 1280;  ///< [u16 len]+Opus (bar-core can exceed 510 B)
 
-    uint8_t*     playPool_ = nullptr;  ///< kPlayPoolSize × kPlayBufSize
+    embed::bytes playPool_;            ///< kPlayPoolSize × kPlayBufSize
     embed::Queue playFreeQ_;           ///< available pool buffers (holds uint8_t*)
     embed::Queue playPendQ_;           ///< frames to decode (holds uint8_t*)
-    volatile bool playbackRunning_ = false;
-    volatile bool endOfResponseReceived_ = false;
-    volatile bool pendingStop_ = false;  ///< set by goIdle() during Playback - playback task transitions when queue drained
+    std::atomic<bool> playbackRunning_{false};
+    std::atomic<bool> endOfResponseReceived_{false};
+    std::atomic<bool> pendingStop_{false};  ///< set by goIdle() during Playback - playback task transitions when queue drained
 
     // ── Tick timer ─────────────────────────────────────────────────────
 
-    esp_timer_handle_t tickTimer_ = nullptr;
+    embed::EspTimer tickTimer_;
 
     // ── Display task (SPI transfers require task context) ─────────────
     embed::Task  displayTask_;
@@ -363,17 +361,18 @@ private:
 
     // ── Mic frame re-chunking buffer (heap-allocated) ─────────────────
 
-    uint8_t* micAccum_    = nullptr;
-    size_t   micAccumLen_ = 0;
+    embed::bytes micAccum_;
+    size_t       micAccumLen_ = 0;
 
     // ── Pre-roll ring (PSRAM). Written by the mic callback, flushed on Recording.
     static constexpr size_t kPrerollSamples =
         (static_cast<size_t>(CONFIG_BAR_FACE_PREROLL_MS) * 16000u) / 1000u;
-    int16_t* prerollBuf_     = nullptr;
+    embed::bytes prerollStore_;
+    int16_t* prerollBuf_     = nullptr;  ///< view into prerollStore_
     size_t   prerollWrite_   = 0;
     size_t   prerollCount_   = 0;
-    SemaphoreHandle_t prerollMux_ = nullptr;
-    volatile bool prerollFlushed_ = false; ///< false until first Recording uplink is queued
+    embed::Mutex prerollMux_;
+    std::atomic<bool> prerollFlushed_{false}; ///< false until first Recording uplink is queued
     bool     sosPending_     = false;      ///< START_OF_SPEECH still owed on the next real frame
     uint32_t prerollSpeechTicks_ = 0;      ///< VAD speech ticks while WaitSession, copied into speechTicks_
 
