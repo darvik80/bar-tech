@@ -327,9 +327,9 @@ void VoiceDetectionService::start() {
     struct MnInitArg {
         VoiceDetectionService* self;
         srmodel_list_t*        models;
-        SemaphoreHandle_t      done;
-    } mnArg{this, models, xSemaphoreCreateBinary()};
-    if (!mnArg.done) {
+        embed::BinarySemaphore done;
+    } mnArg{this, models, {}};
+    if (!mnArg.done.create()) {
         ESP_LOGE(TAG, "MultiNet init semaphore failed");
     } else {
         auto mnInitTask = [](void* p) {
@@ -368,7 +368,7 @@ void VoiceDetectionService::start() {
                 ESP_LOGW(TAG,
                          "MultiNet not available - command-word detection disabled");
             }
-            xSemaphoreGive(a->done);
+            a->done.give();
             for (;;) {
                 vTaskDelay(portMAX_DELAY);
             }
@@ -377,14 +377,11 @@ void VoiceDetectionService::start() {
             mnInitTask, "vd_mn_init", 32768, &mnArg, 5);
         if (!mnTask) {
             ESP_LOGE(TAG, "MultiNet init task create failed");
-            vSemaphoreDelete(mnArg.done);
-        } else if (xSemaphoreTake(mnArg.done, pdMS_TO_TICKS(15000)) != pdTRUE) {
+        } else if (!mnArg.done.take(pdMS_TO_TICKS(15000))) {
             ESP_LOGE(TAG, "MultiNet init timed out");
             mnTask.reset();
-            vSemaphoreDelete(mnArg.done);
         } else {
             mnTask.reset();
-            vSemaphoreDelete(mnArg.done);
         }
     }
 #else
