@@ -199,21 +199,10 @@ fn append_mono_i16(out: &mut Vec<i16>, buf: &AudioBufferRef<'_>) {
 }
 
 fn resample_i16_to_16k_bytes(samples: &[i16], src_rate: u32) -> Vec<u8> {
-    if src_rate == 0 || src_rate == 16000 {
-        return samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-    }
-    let ratio = src_rate as f64 / 16000.0;
-    let out_len = ((samples.len() as f64) / ratio) as usize;
-    let mut out = Vec::with_capacity(out_len * 2);
-    for i in 0..out_len {
-        let src = (i as f64) * ratio;
-        let i0 = src.floor() as usize;
-        let i1 = (i0 + 1).min(samples.len().saturating_sub(1));
-        let frac = src - i0 as f64;
-        let s = samples[i0] as f64 * (1.0 - frac) + samples[i1] as f64 * frac;
-        out.extend_from_slice(&(s as i16).to_le_bytes());
-    }
-    out
+    // Undeclared rate is treated as already-16k by the callers; one band-limited
+    // resampler serves decode and TTS so the two paths cannot diverge.
+    let rate = if src_rate == 0 { 16_000 } else { src_rate };
+    crate::voice::resample_i16_to_16k(samples, rate)
 }
 
 async fn decode_via_ffmpeg(data: &[u8], filename_hint: &str) -> Result<Vec<u8>> {

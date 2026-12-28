@@ -1,7 +1,7 @@
-use anyhow::Result;
 use crate::config::RagConfig;
 use crate::llm::LlmClient;
 use crate::storage::Database;
+use anyhow::Result;
 use std::path::Path;
 use tracing::{info, warn};
 

@@ -6,6 +6,11 @@ const SAMPLE_RATE: i32 = 16_000;
 const CHANNELS: i32 = 1;
 const FRAME_SAMPLES: usize = 960; // 60 ms @ 16 kHz
 const MAX_PACKET: usize = 4000;
+/// Mono speech at 16 kHz: the default rate for this configuration leaves the
+/// sibilants mushy, and the link has room for 48 kbps.
+const BITRATE_BPS: i32 = 48_000;
+/// Host-side encode, no battery budget — spend the CPU on quality.
+const COMPLEXITY: i32 = 10;
 
 pub struct OpusCodec {
     encoder: *mut OpusEncoder,
@@ -32,8 +37,40 @@ impl OpusCodec {
                 opus_encoder_destroy(encoder);
                 return Err(anyhow!("opus_decoder_create failed: {err}"));
             }
-            Ok(Self { encoder, decoder })
+            let codec = Self { encoder, decoder };
+            codec.tune()?;
+            Ok(codec)
         }
+    }
+
+    fn tune(&self) -> Result<()> {
+        unsafe {
+            for (req, val) in [
+                (OPUS_SET_BITRATE_REQUEST, BITRATE_BPS),
+                (OPUS_SET_COMPLEXITY_REQUEST, COMPLEXITY),
+                (OPUS_SET_SIGNAL_REQUEST, OPUS_SIGNAL_VOICE as i32),
+            ] {
+                let rc = opus_encoder_ctl(self.encoder, req as i32, val);
+                if rc != OPUS_OK as i32 {
+                    return Err(anyhow!("opus_encoder_ctl {req} failed: {rc}"));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Start an utterance from a clean coder. The encoder keeps its packet
+    /// history and lookahead across calls, so a reply that follows the previous
+    /// one inherits a predictor fitted to different audio — the first syllable
+    /// comes out garbled. Resetting is cheap compared to re-creating the state.
+    pub fn reset(&mut self) -> Result<()> {
+        unsafe {
+            let rc = opus_encoder_ctl(self.encoder, OPUS_RESET_STATE as i32);
+            if rc != OPUS_OK as i32 {
+                return Err(anyhow!("opus reset failed: {rc}"));
+            }
+        }
+        self.tune()
     }
 
     pub fn frame_samples() -> usize {
@@ -85,6 +122,7 @@ impl OpusCodec {
     }
 
     pub fn encode_pcm_bytes(&mut self, pcm: &[u8]) -> Result<Vec<Vec<u8>>> {
+        self.reset()?;
         let samples: Vec<i16> = pcm
             .chunks_exact(2)
             .map(|c| i16::from_le_bytes([c[0], c[1]]))
@@ -112,5 +150,42 @@ impl Drop for OpusCodec {
                 self.decoder = ptr::null_mut();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tone(frames: usize, freq: f64) -> Vec<u8> {
+        let n = frames * FRAME_SAMPLES;
+        (0..n)
+            .map(|i| {
+                let s = 12_000.0
+                    * (2.0 * std::f64::consts::PI * freq * i as f64 / SAMPLE_RATE as f64).sin();
+                (s.round() as i16).to_le_bytes()
+            })
+            .flatten()
+            .collect()
+    }
+
+    #[test]
+    fn a_second_utterance_encodes_from_a_clean_coder() {
+        let mut codec = OpusCodec::new().unwrap();
+        let input = tone(4, 440.0);
+        let first = codec.encode_pcm_bytes(&input).unwrap();
+        let second = codec.encode_pcm_bytes(&input).unwrap();
+        assert_eq!(first.len(), 4);
+        // Deterministic input through a reset coder must give the same packets;
+        // leftover predictor state makes the repeat cheaper and different.
+        assert_eq!(first, second, "encoder state leaked between utterances");
+
+        let mut pcm = Vec::new();
+        for frame in &second {
+            pcm.extend(codec.decode(frame).unwrap());
+        }
+        assert_eq!(pcm.len(), 4 * FRAME_SAMPLES);
+        let energy = pcm.iter().map(|s| i64::from(*s) * i64::from(*s)).sum::<i64>();
+        assert!(energy > 0, "decoded silence");
     }
 }

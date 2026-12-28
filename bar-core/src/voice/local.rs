@@ -80,45 +80,29 @@ impl TtsEngine for LocalTts {
             return Ok(vec![0u8; 16000 * 2]); // 1s silence
         }
         let dir = tempfile::tempdir()?;
-        let in_txt = dir.path().join("in.txt");
         let out_wav = dir.path().join("out.wav");
-        tokio::fs::write(&in_txt, text).await?;
-        let status = Command::new(&self.binary)
+        let mut child = Command::new(&self.binary)
             .arg("--model")
             .arg(&self.model_path)
             .arg("--output_file")
             .arg(&out_wav)
-            .stdin(Stdio::null())
-            .arg("--")
+            .env("OPENBLAS_NUM_THREADS", "1")
+            .env("OMP_NUM_THREADS", "1")
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .arg(text)
-            .status()
-            .await;
-        // Piper CLI variants differ; try file-based invoke
-        let ok = match status {
-            Ok(s) if s.success() && out_wav.exists() => true,
-            _ => {
-                let mut child = Command::new(&self.binary)
-                    .arg("--model")
-                    .arg(&self.model_path)
-                    .arg("--output_file")
-                    .arg(&out_wav)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .context("spawn piper")?;
-                if let Some(mut stdin) = child.stdin.take() {
-                    use tokio::io::AsyncWriteExt;
-                    stdin.write_all(text.as_bytes()).await?;
-                }
-                let s = child.wait().await?;
-                s.success() && out_wav.exists()
-            }
-        };
-        if !ok {
-            return Err(anyhow!("piper failed"));
+            .spawn()
+            .context("spawn piper")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            stdin.write_all(text.as_bytes()).await?;
+            stdin.write_all(b"\n").await?;
+        }
+        let output = child.wait_with_output().await?;
+        if !output.status.success() || !out_wav.exists() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            let short: String = err.chars().take(300).collect();
+            return Err(anyhow!("piper failed ({}): {short}", output.status));
         }
         let wav = tokio::fs::read(&out_wav).await?;
         let pcm = parse_wav_to_i16(&wav)?;

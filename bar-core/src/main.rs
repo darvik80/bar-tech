@@ -1,6 +1,8 @@
 mod api;
 mod config;
+mod devices;
 mod dialog;
+mod discovery;
 mod llm;
 mod media;
 mod mqtt;
@@ -12,7 +14,8 @@ mod voice;
 use anyhow::{Context, Result};
 use api::{router, start_voice_session, ApiState, VoiceSessionPurpose};
 use config::{AppConfig, VoicePhase};
-use dialog::{DialogEngine, PourExecutor};
+use devices::{DeviceRegistry, MqttDeviceController};
+use dialog::{DeviceController, DialogEngine, PourExecutor};
 use llm::LlmClient;
 use media::{SpeechComplete, SttPcmChunk, UdpServer, WavRotateConfig};
 use mqtt::{
@@ -20,15 +23,16 @@ use mqtt::{
 };
 use pour::MqttPourExecutor;
 use rag::RagIndex;
-use storage::Database;
-use voice::{build_stt, build_tts, SherpaStream, SttEngine, TtsEngine};
 use serde_json::json;
 use std::collections::HashMap;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use storage::Database;
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
+use voice::{build_stt, build_tts, SherpaStream, SttEngine, TtsEngine};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -37,6 +41,7 @@ async fn main() -> Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info,bar_core=debug".into()),
         )
+        .with_ansi(std::io::stdout().is_terminal())
         .init();
 
     let config_path = std::env::args()
@@ -87,11 +92,29 @@ async fn main() -> Result<()> {
     let (udp, mut speech_rx) = UdpServer::bind(cfg.audio.clone(), wav_rotate, stt_tx).await?;
     let udp = Arc::new(udp);
 
+    let phase = cfg.voice.phase;
+    let registry = Arc::new(DeviceRegistry::new(&cfg.devices, &cfg.mqtt.product_id));
+    let dialog: Option<Arc<DialogEngine>> = if phase == VoicePhase::Full {
+        let pour: Arc<dyn PourExecutor> = Arc::new(MqttPourExecutor::new(mqtt.clone()));
+        let devices: Arc<dyn DeviceController> =
+            Arc::new(MqttDeviceController::new(mqtt.clone(), registry.clone()));
+        Some(Arc::new(DialogEngine::new(
+            db.clone(),
+            llm,
+            rag.clone(),
+            pour,
+            devices,
+        )))
+    } else {
+        None
+    };
+
     let api_state = ApiState {
         db: db.clone(),
         rag: rag.clone(),
         udp: udp.clone(),
         mqtt: mqtt.clone(),
+        dialog: dialog.clone(),
     };
     let app = router(api_state);
     let bind = format!("{}:{}", cfg.http.bind, cfg.http.port);
@@ -113,7 +136,6 @@ async fn main() -> Result<()> {
         }
     });
 
-    let phase = cfg.voice.phase;
     let recordings_dir = cfg.voice.recordings_dir.clone();
     let write_wav = cfg.voice.write_wav;
     info!(?phase, %recordings_dir, write_wav, "voice pipeline");
@@ -161,13 +183,9 @@ async fn main() -> Result<()> {
         VoicePhase::Full => {
             let stt: Arc<dyn SttEngine> = Arc::from(build_stt(&cfg.stt)?);
             let tts: Arc<dyn TtsEngine> = Arc::from(build_tts(&cfg.tts)?);
-            let pour: Arc<dyn PourExecutor> = Arc::new(MqttPourExecutor::new(mqtt.clone()));
-            let dialog = Arc::new(DialogEngine::new(
-                db.clone(),
-                llm,
-                rag.clone(),
-                pour,
-            ));
+            let dialog = dialog
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("dialog engine missing in full phase"))?;
             let mqtt_s = mqtt.clone();
             let udp_s = udp.clone();
             let voice_cfg = cfg.voice.clone();
@@ -191,7 +209,11 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn handle_mqtt(mqtt: &SharedMqtt, udp: &Arc<UdpServer>, ev: MqttEvent) -> Result<()> {
+async fn handle_mqtt(
+    mqtt: &SharedMqtt,
+    udp: &Arc<UdpServer>,
+    ev: MqttEvent,
+) -> Result<()> {
     let topic = ev.topic;
     let payload = ev.payload;
 
@@ -209,7 +231,7 @@ async fn handle_mqtt(mqtt: &SharedMqtt, udp: &Arc<UdpServer>, ev: MqttEvent) -> 
             let online = payload.get("online").and_then(|v| v.as_bool()).unwrap_or(true);
             if !online {
                 warn!(%device_id, "device offline — drop sessions");
-                udp.remove_sessions_by_device_id(&device_id).await;
+                udp.drop_device_sessions(&device_id).await;
             }
         }
         return Ok(());
@@ -235,9 +257,22 @@ async fn handle_mqtt(mqtt: &SharedMqtt, udp: &Arc<UdpServer>, ev: MqttEvent) -> 
             start_voice_session(mqtt, udp, &device_id, VoiceSessionPurpose::Listen).await?;
         }
         "session_closed" => {
-            if let Some(sid) = payload.get("session_id").and_then(|v| v.as_str()) {
-                info!(%device_id, session_id = sid, "session_closed");
-                udp.remove_session_by_session_id(sid).await;
+            let sid = payload
+                .get("session_id")
+                .or_else(|| payload.get("data").and_then(|d| d.get("session_id")))
+                .and_then(|v| v.as_str());
+            match sid {
+                Some(sid) => {
+                    info!(%device_id, session_id = sid, "session_closed");
+                    udp.close_session(sid).await;
+                }
+                None => {
+                    // The firmware event predates the data.session_id field, so
+                    // the id is often absent — flush whatever the device managed
+                    // to uplink instead of throwing the utterance away.
+                    warn!(%device_id, "session_closed without session_id — flush device session");
+                    udp.close_device_sessions(&device_id).await;
+                }
             }
         }
         other => {
@@ -430,7 +465,7 @@ async fn process_speech_record(
     }
 
     info!(%device_id, session = %session_id, "EOS - session closing");
-    udp.remove_session_by_session_id(&session_id).await;
+    udp.close_session(&session_id).await;
     mqtt.publish_attributes(
         &device_id,
         json!({
@@ -481,7 +516,13 @@ async fn process_speech_full(
             warn!(rms = rms_i16(&speech.pcm), min = voice_min_rms, "audio too quiet");
             String::new()
         } else {
-            stt.transcribe(&speech.pcm).await.unwrap_or_default()
+            match stt.transcribe(&speech.pcm).await {
+                Ok(text) => text,
+                Err(e) => {
+                    warn!(%device_id, error = %e, "STT request failed");
+                    String::new()
+                }
+            }
         };
 
         let reply = if text.trim().is_empty() {
@@ -498,7 +539,16 @@ async fn process_speech_full(
         .await?;
 
         let pcm = tts.synthesize(&reply).await?;
-        udp.send_pcm_response(udp_session_id, &pcm).await?;
+        match udp.send_pcm_response(udp_session_id, &pcm).await {
+            Ok(()) => {}
+            // A flushed utterance arrives with its session already closed by the
+            // face, so the transcript belongs to history but nobody is listening.
+            Err(e) if e.to_string().contains("session not found") => {
+                info!(%device_id, "reply dropped — device already left the session");
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
 
         mqtt.publish_attributes(&device_id, json!({"ui_state": "idle", "ui_text": ""}))
             .await?;
@@ -511,7 +561,12 @@ async fn process_speech_full(
         let _ = mqtt
             .publish_attributes(
                 &device_id,
-                json!({"ui_state": "idle", "ui_text": "Error occurred"}),
+                json!({
+                    "ui_state": "idle",
+                    "ui_text": "Error occurred",
+                    "session_id": "",
+                    "session_status": "closed"
+                }),
             )
             .await;
         return Err(anyhow::anyhow!(e.to_string()));

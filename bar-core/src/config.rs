@@ -17,6 +17,9 @@ pub struct AppConfig {
     pub llm: LlmConfig,
     pub rag: RagConfig,
     pub db: DbConfig,
+    /// Device discovery + command tools for the dialog LLM.
+    #[serde(default)]
+    pub devices: DevicesConfig,
 }
 
 /// Voice pipeline stage.
@@ -203,6 +206,41 @@ impl MqttConfig {
         Ok(format!("{}/commands/{}/{}", self.rules_bus, slug, product))
     }
 
+    fn discovery_plugin_id_resolved(&self) -> Result<String> {
+        if let Some(id) = plugin_id_from_user(&self.username) {
+            return Ok(id);
+        }
+        let id = self.plugin_id.trim();
+        if id.is_empty() {
+            return Err(anyhow::anyhow!("plugin_id missing in config and username"));
+        }
+        Ok(id.to_string())
+    }
+
+    /// `{rules_bus}/commands/{account_slug}/_platform/{plugin_id}/discovery`
+    pub fn discovery_command_topic(&self) -> Result<String> {
+        let slug = self.account_slug_resolved()?;
+        let plugin_id = self.discovery_plugin_id_resolved()?;
+        Ok(format!(
+            "{}/commands/{}/_platform/{}/discovery",
+            self.rules_bus.trim_end_matches('/'),
+            slug,
+            plugin_id
+        ))
+    }
+
+    /// `{rules_bus}/events/{account_slug}/_platform/{plugin_id}/discovery/reply`
+    pub fn discovery_reply_topic(&self) -> Result<String> {
+        let slug = self.account_slug_resolved()?;
+        let plugin_id = self.discovery_plugin_id_resolved()?;
+        Ok(format!(
+            "{}/events/{}/_platform/{}/discovery/reply",
+            self.rules_bus.trim_end_matches('/'),
+            slug,
+            plugin_id
+        ))
+    }
+
     fn expand(&self, template: &str) -> Result<String> {
         let slug = self.account_slug_resolved().unwrap_or_default();
         Ok(template
@@ -213,7 +251,7 @@ impl MqttConfig {
     }
 }
 
-/// Parse `extplg_{account_slug}_{plugin_id}` → account_slug.
+/// Parse `extplg_{account_slug}_{plugin_id}` → account_slug (first segment after prefix).
 pub fn account_slug_from_user(mqtt_user: &str) -> Result<String> {
     let rest = mqtt_user
         .strip_prefix("extplg_")
@@ -223,6 +261,16 @@ pub fn account_slug_from_user(mqtt_user: &str) -> Result<String> {
         .filter(|(s, rest)| !s.is_empty() && !rest.is_empty())
         .with_context(|| format!("mqtt user must be extplg_{{slug}}_{{plugin}}: {mqtt_user}"))?;
     Ok(slug.to_string())
+}
+
+/// Parse `extplg_{account_slug}_{plugin_id}` → plugin_id (everything after the first `_`).
+pub fn plugin_id_from_user(mqtt_user: &str) -> Option<String> {
+    let rest = mqtt_user.strip_prefix("extplg_")?;
+    let (slug, plugin) = rest.split_once('_')?;
+    if slug.is_empty() || plugin.is_empty() {
+        return None;
+    }
+    Some(plugin.to_string())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -282,10 +330,43 @@ pub struct TtsLocalConfig {
 pub struct LlmConfig {
     pub base_url: String,
     pub api_key_env: String,
+    /// Literal key, for the gitignored `config.yaml` only. Wins over `api_key_env`.
+    #[serde(default)]
+    pub api_key: Option<String>,
     pub model: String,
     pub temperature: f32,
     pub max_tokens: u32,
     pub timeout_sec: u64,
+    #[serde(default)]
+    pub provider: LlmProvider,
+    /// Gemini only: thinking budget passed as `reasoning_effort`
+    /// (none, minimal, low, medium, high). Ignored by other providers.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+}
+
+/// Chat-completions dialect of the `llm` block.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LlmProvider {
+    /// OpenAI-shaped API: llama-server, LM Studio, vLLM, api.openai.com.
+    #[default]
+    Openai,
+    /// Gemini behind its OpenAI-compatible layer
+    /// (`https://generativelanguage.googleapis.com/v1beta/openai`).
+    Gemini,
+}
+
+impl LlmConfig {
+    /// Literal `api_key` first, then the variable named by `api_key_env`.
+    pub fn resolve_key(&self) -> Option<String> {
+        self.api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| AppConfig::resolve_api_key(&self.api_key_env))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -315,5 +396,104 @@ impl AppConfig {
 
     pub fn resolve_api_key(env_name: &str) -> Option<String> {
         env::var(env_name).ok().filter(|s| !s.is_empty())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DevicesConfig {
+    /// Expose devices discovered from MQTT events to the dialog LLM.
+    #[serde(default = "default_devices_enabled")]
+    pub enabled: bool,
+    /// Human names the LLM searches by, e.g. `гирлянда: esp32-s3-garland`.
+    #[serde(default)]
+    pub aliases: std::collections::HashMap<String, String>,
+}
+
+impl Default for DevicesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_devices_enabled(),
+            aliases: std::collections::HashMap::new(),
+        }
+    }
+}
+
+fn default_devices_enabled() -> bool {
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_config_parses() {
+        let yaml = include_str!("../config.example.yaml");
+        let cfg: AppConfig = serde_yaml::from_str(yaml)
+            .context("config.example.yaml")
+            .unwrap();
+        assert_eq!(cfg.llm.provider, LlmProvider::Openai);
+    }
+
+    #[test]
+    fn llm_provider_defaults_to_openai_and_gemini_switch_parses() {
+        let local: LlmConfig = serde_yaml::from_str(
+            "base_url: http://127.0.0.1:8080/v1\napi_key_env: OPENAI_API_KEY\nmodel: local\ntemperature: 0.7\nmax_tokens: 256\ntimeout_sec: 60\n",
+        )
+        .unwrap();
+        assert_eq!(local.provider, LlmProvider::Openai);
+        assert_eq!(local.reasoning_effort, None);
+
+        let cloud: LlmConfig = serde_yaml::from_str(
+            "base_url: https://generativelanguage.googleapis.com/v1beta/openai\napi_key_env: GEMINI_API_KEY\nmodel: gemini-flash-lite-latest\ntemperature: 0.7\nmax_tokens: 256\ntimeout_sec: 60\nprovider: gemini\nreasoning_effort: minimal\n",
+        )
+        .unwrap();
+        assert_eq!(cloud.provider, LlmProvider::Gemini);
+        assert_eq!(cloud.reasoning_effort.as_deref(), Some("minimal"));
+    }
+
+    #[test]
+    fn literal_api_key_placeholder_is_ignored() {
+        let yaml = "base_url: https://generativelanguage.googleapis.com/v1beta/openai\napi_key_env: BAR_CORE_TEST_ABSENT_KEY\nmodel: gemini-flash-lite-latest\ntemperature: 0.7\nmax_tokens: 256\ntimeout_sec: 60\nprovider: gemini\n";
+
+        let pasted: LlmConfig =
+            serde_yaml::from_str(&format!("{yaml}api_key: pasted-key\n")).unwrap();
+        assert_eq!(pasted.resolve_key().as_deref(), Some("pasted-key"));
+
+        // An empty placeholder must not look like a key: the env var still wins.
+        let blank: LlmConfig = serde_yaml::from_str(&format!("{yaml}api_key: \"\"\n")).unwrap();
+        assert_eq!(blank.resolve_key(), None);
+
+        let omitted: LlmConfig = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(omitted.resolve_key(), None);
+    }
+
+    #[test]
+    fn discovery_topics_derive_from_user() {
+        let cfg = MqttConfig {
+            broker: "mqtt://localhost:1883".into(),
+            plugin_id: "ignored-config-id".into(),
+            product_id: "Main".into(),
+            username: "extplg_def_bar-core".into(),
+            password: "secret".into(),
+            rules_bus: "platform/v1".into(),
+            account_slug: String::new(),
+            events_subscribe: String::new(),
+            commands_prefix: String::new(),
+            platform_url: String::new(),
+            register_token_env: "IOT_ADMIN_TOKEN".into(),
+        };
+        assert_eq!(
+            cfg.discovery_command_topic().unwrap(),
+            "platform/v1/commands/def/_platform/bar-core/discovery"
+        );
+        assert_eq!(
+            cfg.discovery_reply_topic().unwrap(),
+            "platform/v1/events/def/_platform/bar-core/discovery/reply"
+        );
+        assert_eq!(
+            plugin_id_from_user("extplg_under_score_id").as_deref(),
+            Some("score_id")
+        );
     }
 }

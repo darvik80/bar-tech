@@ -42,6 +42,11 @@ stt:
   local:
     base_url: "http://127.0.0.1:8082"
     language: "ru"
+  # Whisper.cpp paths for scripts/restart-ai.ps1 (bar-core ignores this block).
+  # server:
+  #   binary_path: "C:/path/to/whisper-server.exe"
+  #   model_path: "C:/path/to/ggml-small.bin"
+  #   threads: 4
   cloud:
     base_url: "https://api.openai.com/v1"
     api_key_env: OPENAI_API_KEY
@@ -50,7 +55,7 @@ stt:
 tts:
   mode: local   # local | cloud
   local:
-    binary_path: "D:/Projects/piper/piper.exe"
+    binary_path: "C:/Users/darvik/scoop/apps/python313/current/Scripts/piper.exe"
     model_dir: "D:/Projects/piper/models"
     voice: "ru_RU-ruslan-medium"
   cloud:
@@ -62,10 +67,39 @@ tts:
 llm:
   base_url: "https://api.openai.com/v1"
   api_key_env: OPENAI_API_KEY
+  # Or keep the key in this file (config.yaml is gitignored) — it wins over
+  # api_key_env. Leave it empty to fall back to the environment variable.
+  # api_key: "sk-..."
   model: "gpt-4o-mini"
   temperature: 0.7
   max_tokens: 256
   timeout_sec: 60
+  # openai (default) = any OpenAI-shaped server: llama-server, LM Studio, vLLM.
+  # gemini = Google's OpenAI-compatible layer; enforces tool_choice "required"
+  # on its own, so the llama workarounds (greedy decoding, enlarged token
+  # budget) are skipped and temperature/max_tokens from this block are honoured.
+  provider: "openai"
+  # Gemini only — thinking budget: none|minimal|low|medium|high.
+  # reasoning_effort: "minimal"
+  #
+  # Gemini cloud variant:
+  # base_url: "https://generativelanguage.googleapis.com/v1beta/openai"
+  # api_key_env: GEMINI_API_KEY
+  # api_key: "AIza..."            # or paste the key here instead
+  # model: "gemini-flash-lite-latest"
+  # provider: "gemini"
+  # Then point rag.embed_model at a Gemini embedding model
+  # (e.g. "gemini-embedding-001") or embedding calls keep going to the
+  # OpenAI-shaped model name.
+  # Optional: local llama-server paths/options for scripts/install-ai.ps1
+  # (bar-core and restart-ai.ps1 both ignore this block; the local LLM is no
+  # longer started by restart-ai.ps1 — see llm.provider above).
+  # server:
+  #   binary_path: "C:/path/to/llama-server.exe"
+  #   model_path: "C:/path/to/model.gguf"
+  #   threads: 8
+  #   gpu_layers: 99
+  #   context_size: 4096
 
 rag:
   knowledge_dir: "data/knowledge"
@@ -78,3 +112,11 @@ db:
   path: "data/bar-core.db"
   max_turns: 10
   retention_days: 7
+
+# Device discovery + RPC commands for the dialog LLM.
+devices:
+  enabled: true
+  # Devices/status and RPCs go through platform discovery (platform.* over MQTT).
+  # Aliases only add human names for search.
+  aliases:
+    гирлянда: "esp32-s3-garland"

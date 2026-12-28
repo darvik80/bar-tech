@@ -1,12 +1,13 @@
-use anyhow::{anyhow, Context, Result};
 use crate::config::MqttConfig;
+use anyhow::{anyhow, Context, Result};
 use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, QoS};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info, warn};
 use url::Url;
 
@@ -16,28 +17,43 @@ pub struct MqttEvent {
     pub payload: Value,
 }
 
+type DiscoveryPending = Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>;
+
 pub struct MqttPlugin {
     client: AsyncClient,
     cfg: MqttConfig,
     rpc_id: AtomicU64,
+    discovery_id: AtomicU64,
+    discovery_command_topic: String,
+    discovery_reply_topic: String,
+    discovery_pending: DiscoveryPending,
 }
 
 impl MqttPlugin {
     /// Optionally register with iot-platform (`platform_url` + admin JWT env),
     /// then connect and subscribe to the account rules-bus events.
     pub async fn connect(mut cfg: MqttConfig) -> Result<(Self, mpsc::Receiver<MqttEvent>)> {
-        if let Some(reg) = try_register(&cfg).await? {
-            apply_registration(&mut cfg, reg)?;
+        // Registering on the platform rotates mqtt_pass, so only do it on first
+        // run when the config has no real credentials yet.
+        if cfg.password.is_empty() || cfg.password == "change-me" {
+            if let Some(reg) = try_register(&cfg).await? {
+                apply_registration(&mut cfg, reg)?;
+            }
+        } else {
+            info!("using yaml mqtt creds (skip auto-register)");
         }
 
         let slug = cfg.account_slug_resolved()?;
         let events = cfg.events_topic()?;
+        let discovery_command_topic = cfg.discovery_command_topic()?;
+        let discovery_reply_topic = cfg.discovery_reply_topic()?;
         info!(
             plugin = %cfg.plugin_id,
             account = %slug,
             product = %cfg.product_id,
             user = %cfg.username,
             %events,
+            discovery_reply = %discovery_reply_topic,
             "iot-platform external plugin"
         );
 
@@ -59,13 +75,39 @@ impl MqttPlugin {
             .await
             .context("mqtt subscribe")?;
         info!(topic = %events, "mqtt subscribed");
+        if discovery_reply_topic != events {
+            client
+                .subscribe(&discovery_reply_topic, QoS::AtLeastOnce)
+                .await
+                .context("mqtt subscribe discovery reply")?;
+            info!(topic = %discovery_reply_topic, "mqtt subscribed");
+        }
 
+        let discovery_pending: DiscoveryPending = Arc::new(Mutex::new(HashMap::new()));
+        let pending_task = discovery_pending.clone();
+        let reply_topic_task = discovery_reply_topic.clone();
         let (tx, rx) = mpsc::channel(128);
         tokio::spawn(async move {
             loop {
                 match eventloop.poll().await {
                     Ok(Event::Incoming(Incoming::Publish(p))) => {
                         let topic = p.topic.clone();
+                        if topic == reply_topic_task {
+                            match serde_json::from_slice::<Value>(&p.payload) {
+                                Ok(reply) => {
+                                    if let Some(id) = reply.get("id").and_then(|v| v.as_str()) {
+                                        let waiter = pending_task.lock().unwrap().remove(id);
+                                        if let Some(waiter) = waiter {
+                                            let _ = waiter.send(reply);
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!(%topic, error = %e, "bad discovery reply json")
+                                }
+                            }
+                            continue;
+                        }
                         match serde_json::from_slice::<Value>(&p.payload) {
                             Ok(payload) => {
                                 let _ = tx
@@ -92,6 +134,10 @@ impl MqttPlugin {
                 client,
                 cfg,
                 rpc_id: AtomicU64::new(1),
+                discovery_id: AtomicU64::new(1),
+                discovery_command_topic,
+                discovery_reply_topic,
+                discovery_pending,
             },
             rx,
         ))
@@ -132,6 +178,79 @@ impl MqttPlugin {
             .await
             .context("publish attributes")?;
         Ok(())
+    }
+
+    /// Publish a `platform.*` discovery request over the rules bus and await
+    /// the single correlated reply.
+    pub async fn discovery_call(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let seq = self.discovery_id.fetch_add(1, Ordering::Relaxed);
+        let id = format!("bc-{}-{seq}", std::process::id());
+        let (tx, rx) = oneshot::channel();
+        self.discovery_pending
+            .lock()
+            .unwrap()
+            .insert(id.clone(), tx);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let body = json!({
+            "id": id,
+            "method": method,
+            "params": params,
+            "ts": ts,
+        });
+        tracing::debug!(
+            %method,
+            command = %self.discovery_command_topic,
+            reply = %self.discovery_reply_topic,
+            "discovery call"
+        );
+        if let Err(e) = self
+            .client
+            .publish(
+                &self.discovery_command_topic,
+                QoS::AtLeastOnce,
+                false,
+                body.to_string(),
+            )
+            .await
+        {
+            self.discovery_pending.lock().unwrap().remove(&id);
+            return Err(anyhow!("discovery {method}: publish failed: {e}"));
+        }
+        let reply = match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(_)) => {
+                self.discovery_pending.lock().unwrap().remove(&id);
+                return Err(anyhow!("discovery {method}: reply channel closed"));
+            }
+            Err(_) => {
+                self.discovery_pending.lock().unwrap().remove(&id);
+                return Err(anyhow!(
+                    "discovery {method}: no reply in {}ms",
+                    timeout.as_millis()
+                ));
+            }
+        };
+        if reply.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            Ok(reply.get("result").cloned().unwrap_or(Value::Null))
+        } else {
+            let code = reply
+                .pointer("/error/code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("error");
+            let message = reply
+                .pointer("/error/message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            Err(anyhow!("discovery {method}: {code}: {message}"))
+        }
     }
 
     pub fn product_id(&self) -> &str {

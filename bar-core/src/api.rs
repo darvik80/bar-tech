@@ -1,12 +1,13 @@
+use crate::dialog::DialogEngine;
+use crate::media::{decode_to_pcm16_16k, LiveDevice, UdpServer};
+use crate::mqtt::SharedMqtt;
+use crate::rag::RagIndex;
+use crate::storage::{Database, Device};
 use axum::extract::{Multipart, Path, State};
 use axum::http::StatusCode;
 use axum::response::Html;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use crate::media::{decode_to_pcm16_16k, LiveDevice, UdpServer};
-use crate::mqtt::SharedMqtt;
-use crate::rag::RagIndex;
-use crate::storage::{Database, Device};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -19,6 +20,7 @@ pub struct ApiState {
     pub rag: Arc<RagIndex>,
     pub udp: Arc<UdpServer>,
     pub mqtt: SharedMqtt,
+    pub dialog: Option<Arc<DialogEngine>>,
 }
 
 pub fn router(state: ApiState) -> Router {
@@ -28,6 +30,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/v1/devices", get(list_devices))
         .route("/v1/devices/live", get(list_live_devices))
         .route("/v1/devices/{device_id}/play", post(play_audio))
+        .route("/v1/devices/{device_id}/dialog", post(text_dialog))
         .route("/v1/rag/reload", post(reload_rag))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -186,6 +189,26 @@ async fn list_devices(State(st): State<ApiState>) -> Json<Vec<Device>> {
 
 async fn list_live_devices(State(st): State<ApiState>) -> Json<Vec<LiveDevice>> {
     Json(st.udp.list_live().await)
+}
+
+async fn text_dialog(
+    State(st): State<ApiState>,
+    Path(device_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let dialog = st.dialog.as_ref().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "voice.phase is not full".to_string(),
+    ))?;
+    let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if text.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "text required".into()));
+    }
+    let reply = dialog
+        .process_utterance(&device_id, text)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({"ok": true, "reply": reply})))
 }
 
 #[derive(Serialize)]

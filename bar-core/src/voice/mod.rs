@@ -4,15 +4,15 @@ mod sherpa;
 mod streaming;
 mod wav;
 
+use crate::config::{SttConfig, TtsConfig, VoiceMode};
 use anyhow::Result;
 use async_trait::async_trait;
-use crate::config::{SttConfig, TtsConfig, VoiceMode};
 use cloud::{CloudStt, CloudTts};
 use local::{LocalStt, LocalTts};
 use streaming::ChunkedStreamingStt;
 
 pub use sherpa::SherpaStream;
-pub use streaming::{SttResult, StreamingSttEngine};
+pub use streaming::StreamingSttEngine;
 
 #[async_trait]
 pub trait SttEngine: Send + Sync {
@@ -54,4 +54,4 @@ pub fn build_tts(cfg: &TtsConfig) -> Result<Box<dyn TtsEngine>> {
     }
 }
 
-pub use wav::pcm16_to_wav;
+pub use wav::{pcm16_to_wav, resample_i16_to_16k};
