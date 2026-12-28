@@ -347,6 +347,45 @@ pub struct LlmConfig {
     /// (none, minimal, low, medium, high). Ignored by other providers.
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// Optional local mini-model for simple device commands. Disabled by
+    /// default: the whole turn goes to the cloud model above.
+    #[serde(default)]
+    pub local: LocalLlmConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LocalLlmConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_local_llm_url")]
+    pub base_url: String,
+    #[serde(default = "default_local_llm_model")]
+    pub model: String,
+    #[serde(default = "default_local_llm_timeout")]
+    pub timeout_sec: u64,
+}
+
+impl Default for LocalLlmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: default_local_llm_url(),
+            model: default_local_llm_model(),
+            timeout_sec: default_local_llm_timeout(),
+        }
+    }
+}
+
+fn default_local_llm_url() -> String {
+    "http://127.0.0.1:8080/v1".into()
+}
+
+fn default_local_llm_model() -> String {
+    "local".into()
+}
+
+fn default_local_llm_timeout() -> u64 {
+    20
 }
 
 /// Chat-completions dialect of the `llm` block.
@@ -371,15 +410,78 @@ impl LlmConfig {
             .map(str::to_string)
             .or_else(|| AppConfig::resolve_api_key(&self.api_key_env))
     }
+
+    /// Client config for the optional local mini-model, or `None` when the
+    /// option is off (the default: everything goes to the cloud model).
+    pub fn local_chat(&self) -> Option<LlmConfig> {
+        if !self.local.enabled {
+            return None;
+        }
+        Some(LlmConfig {
+            base_url: self.local.base_url.clone(),
+            api_key_env: String::new(),
+            api_key: None,
+            model: self.local.model.clone(),
+            temperature: self.temperature,
+            max_tokens: self.max_tokens,
+            timeout_sec: self.local.timeout_sec,
+            provider: LlmProvider::Openai,
+            reasoning_effort: None,
+            local: LocalLlmConfig::default(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RagConfig {
     pub knowledge_dir: String,
     pub top_k: usize,
-    pub embed_model: String,
     pub chunk_size: usize,
     pub chunk_overlap: usize,
+    #[serde(default)]
+    pub embedding: EmbeddingConfig,
+    /// Cosine cut-off; `None` picks a default suited for the embedding model.
+    #[serde(default)]
+    pub min_score: Option<f32>,
+}
+
+/// Where the vectors come from. `fastembed` runs a small multilingual ONNX
+/// model in-process; `gemini` calls the cloud `llm` endpoint's `/embeddings`.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum EmbeddingEngine {
+    #[default]
+    Fastembed,
+    Gemini,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EmbeddingConfig {
+    #[serde(default)]
+    pub engine: EmbeddingEngine,
+    #[serde(default = "default_embedding_model")]
+    pub model: String,
+    /// Fastembed model cache (downloaded once from Hugging Face).
+    #[serde(default = "default_models_dir")]
+    pub cache_dir: String,
+}
+
+impl Default for EmbeddingConfig {
+    fn default() -> Self {
+        Self {
+            engine: EmbeddingEngine::Fastembed,
+            model: default_embedding_model(),
+            cache_dir: default_models_dir(),
+        }
+    }
+}
+
+fn default_embedding_model() -> String {
+    "multilingual-e5-small".into()
+}
+
+fn default_models_dir() -> String {
+    "data/models".into()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -470,6 +572,45 @@ mod tests {
 
         let omitted: LlmConfig = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(omitted.resolve_key(), None);
+    }
+
+    #[test]
+    fn rag_embedding_defaults_to_local_fastembed() {
+        let rag: RagConfig = serde_yaml::from_str(
+            "knowledge_dir: data/knowledge\ntop_k: 4\nchunk_size: 800\nchunk_overlap: 100\n",
+        )
+        .unwrap();
+        assert_eq!(rag.embedding.engine, EmbeddingEngine::Fastembed);
+        assert_eq!(rag.embedding.model, "multilingual-e5-small");
+        assert_eq!(rag.min_score, None);
+    }
+
+    #[test]
+    fn gemini_embedding_is_opt_in() {
+        let rag: RagConfig = serde_yaml::from_str(
+            "knowledge_dir: k\ntop_k: 4\nchunk_size: 800\nchunk_overlap: 100\nembedding:\n  engine: gemini\n  model: gemini-embedding-001\n",
+        )
+        .unwrap();
+        assert_eq!(rag.embedding.engine, EmbeddingEngine::Gemini);
+        assert_eq!(rag.embedding.model, "gemini-embedding-001");
+    }
+
+    #[test]
+    fn local_mini_model_is_off_by_default_and_opts_in_by_flag() {
+        let yaml = "base_url: http://127.0.0.1:8080/v1\napi_key_env: X\nmodel: m\ntemperature: 0.7\nmax_tokens: 256\ntimeout_sec: 60\n";
+        let cfg: LlmConfig = serde_yaml::from_str(yaml).unwrap();
+        assert!(!cfg.local.enabled);
+        assert!(cfg.local_chat().is_none());
+
+        let cfg: LlmConfig = serde_yaml::from_str(&format!(
+            "{yaml}local:\n  enabled: true\n  base_url: http://127.0.0.1:8081/v1\n  model: mini\n"
+        ))
+        .unwrap();
+        let local = cfg.local_chat().expect("enabled local model");
+        assert_eq!(local.base_url, "http://127.0.0.1:8081/v1");
+        assert_eq!(local.model, "mini");
+        assert_eq!(local.provider, LlmProvider::Openai);
+        assert!(local.local_chat().is_none(), "no recursion into local");
     }
 
     #[test]

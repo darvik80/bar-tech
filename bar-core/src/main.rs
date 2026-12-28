@@ -3,6 +3,7 @@ mod config;
 mod devices;
 mod dialog;
 mod discovery;
+mod embed;
 mod llm;
 mod media;
 mod mqtt;
@@ -34,6 +35,7 @@ use voice::{build_full_stt, build_stt, build_tts, SherpaStream, SttEngine, TtsEn
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let boot = Instant::now();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -56,13 +58,47 @@ async fn main() -> Result<()> {
     let db = Database::open(cfg.db.clone())?;
     db.purge_old()?;
 
-    let llm = LlmClient::new(&cfg.llm, &cfg.rag.embed_model)?;
-    let rag = Arc::new(RagIndex::new(cfg.rag.clone(), db.clone(), llm.clone()));
+    let llm = LlmClient::new(&cfg.llm, "")?;
+    let rag = Arc::new(RagIndex::pending(cfg.rag.clone(), db.clone()));
     if cfg.voice.phase == VoicePhase::Full {
-        match rag.reindex().await {
-            Ok(n) => info!(chunks = n, "rag ready"),
-            Err(e) => warn!(error = %e, "rag reindex skipped"),
-        }
+        // The ONNX session takes seconds to load; HTTP, MQTT and the UDP
+        // listener must come up without waiting for it.
+        let rag_bg = rag.clone();
+        let rag_cfg = cfg.rag.clone();
+        let llm_cfg = cfg.llm.clone();
+        tokio::spawn(async move {
+            let started = Instant::now();
+            info!(engine = ?rag_cfg.embedding.engine, model = %rag_cfg.embedding.model, "rag: loading embedding model");
+            let loaded =
+                tokio::task::spawn_blocking(move || embed::from_config(&rag_cfg, &llm_cfg)).await;
+            let embedder = match loaded {
+                Ok(Ok(e)) => e,
+                Ok(Err(e)) => {
+                    warn!(error = %e, "rag disabled — embedding model failed to load");
+                    return;
+                }
+                Err(e) => {
+                    warn!(error = %e, "rag disabled — embedding model loader failed");
+                    return;
+                }
+            };
+            if let Err(e) = rag_bg.install_embedder(embedder) {
+                warn!(error = %e, "rag embedder already installed");
+            }
+            match rag_bg.reindex().await {
+                Ok(stats) => info!(
+                    docs = stats.docs,
+                    chunks = stats.chunks,
+                    embedded = stats.embedded,
+                    reused = stats.reused,
+                    failed = stats.failed,
+                    model = rag_bg.model_id(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "rag ready"
+                ),
+                Err(e) => warn!(error = %e, "rag reindex skipped"),
+            }
+        });
     } else {
         info!(?cfg.voice.phase, "skip rag reindex");
     }
@@ -108,9 +144,17 @@ async fn main() -> Result<()> {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             }
         });
+        let local_llm = match cfg.llm.local_chat() {
+            Some(local_cfg) => {
+                info!(base_url = %local_cfg.base_url, model = %local_cfg.model, "local mini-model enabled for device commands");
+                Some(LlmClient::new(&local_cfg, "")?)
+            }
+            None => None,
+        };
         Some(Arc::new(DialogEngine::new(
             db.clone(),
             llm,
+            local_llm,
             rag.clone(),
             pour,
             devices,
@@ -213,7 +257,10 @@ async fn main() -> Result<()> {
         }
     }
 
-    info!("bar-core started");
+    info!(
+        boot_ms = boot.elapsed().as_millis() as u64,
+        "bar-core started"
+    );
     tokio::signal::ctrl_c().await?;
     info!("shutting down");
     Ok(())

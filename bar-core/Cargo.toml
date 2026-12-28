@@ -16,6 +16,7 @@ axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
+fastembed = "8.1.2"
 futures-util = "0.3"
 libopus_sys = { version = "0.3", features = ["bundled"] }
 rand = "0.8"

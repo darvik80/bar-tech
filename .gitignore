@@ -33,6 +33,7 @@ __pycache__/
 .venv/
 bar-core/data/*.db
 bar-core/data/*.db-*
+bar-core/data/models/
 *.log
 
 # OS

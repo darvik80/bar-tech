@@ -207,7 +207,7 @@ struct EmbedData {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::LlmConfig;
+    use crate::config::{LlmConfig, LocalLlmConfig};
 
     fn client(provider: LlmProvider, effort: Option<&str>) -> LlmClient {
         let cfg = LlmConfig {
@@ -220,6 +220,7 @@ mod tests {
             timeout_sec: 60,
             provider,
             reasoning_effort: effort.map(str::to_string),
+            local: LocalLlmConfig::default(),
         };
         LlmClient::new(&cfg, "test-embed").unwrap()
     }
@@ -236,6 +237,7 @@ mod tests {
             timeout_sec: 60,
             provider: LlmProvider::Gemini,
             reasoning_effort: None,
+            local: LocalLlmConfig::default(),
         };
         let with_key = LlmClient::new(&cfg, "test-embed").unwrap();
         assert_eq!(with_key.api_key.as_deref(), Some("pasted-key"));
@@ -302,6 +304,7 @@ mod tests {
             timeout_sec: 60,
             provider: LlmProvider::Gemini,
             reasoning_effort: None,
+            local: LocalLlmConfig::default(),
         };
         let err = LlmClient::new(&cfg, "test-embed")
             .err()

@@ -1,14 +1,14 @@
 use crate::dialog::DialogEngine;
 use crate::media::{decode_to_pcm16_16k, LiveDevice, UdpServer};
 use crate::mqtt::SharedMqtt;
-use crate::rag::RagIndex;
-use crate::storage::{Database, Device};
+use crate::rag::{RagIndex, ReindexStats};
+use crate::storage::{Database, Device, KbDoc};
 use axum::extract::{Multipart, Path, State};
 use axum::http::StatusCode;
 use axum::response::Html;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tower_http::trace::TraceLayer;
@@ -32,6 +32,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/v1/devices/{device_id}/play", post(play_audio))
         .route("/v1/devices/{device_id}/dialog", post(text_dialog))
         .route("/v1/rag/reload", post(reload_rag))
+        .route("/v1/knowledge", get(list_knowledge).post(upsert_knowledge))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -215,14 +216,58 @@ async fn text_dialog(
     Ok(Json(json!({"ok": true, "reply": reply})))
 }
 
-#[derive(Serialize)]
-struct ReloadResp {
-    chunks: usize,
+async fn reload_rag(
+    State(st): State<ApiState>,
+) -> Result<Json<ReindexStats>, (StatusCode, String)> {
+    st.rag
+        .reindex()
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
-async fn reload_rag(State(st): State<ApiState>) -> Json<ReloadResp> {
-    let chunks = st.rag.reindex().await.unwrap_or(0);
-    Json(ReloadResp { chunks })
+async fn list_knowledge(State(st): State<ApiState>) -> Json<Vec<KbDoc>> {
+    Json(st.db.list_docs().unwrap_or_default())
+}
+
+#[derive(Deserialize)]
+struct KnowledgeBody {
+    kind: String,
+    #[serde(default)]
+    title: String,
+    body: String,
+    #[serde(default)]
+    tags: String,
+    /// device_id for per-device memory; empty = global knowledge.
+    #[serde(default)]
+    scope: String,
+}
+
+/// Add or replace a knowledge doc (`kind` menu|faq|fact|joke|story|phrase|
+/// persona); the same kind+title+scope is updated in place. Indexed at once.
+async fn upsert_knowledge(
+    State(st): State<ApiState>,
+    Json(req): Json<KnowledgeBody>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let kind = req.kind.trim();
+    if kind.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "kind required".into()));
+    }
+    if req.body.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "body required".into()));
+    }
+    let title = if req.title.trim().is_empty() {
+        kind.to_string()
+    } else {
+        req.title.trim().to_string()
+    };
+    let id = st
+        .rag
+        .add_doc(kind, &title, &req.body, req.tags.trim(), req.scope.trim())
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    info!(kind, %title, id, "knowledge doc upserted");
+    Ok(Json(json!({"ok": true, "id": id})))
 }
 
 #[derive(Serialize)]

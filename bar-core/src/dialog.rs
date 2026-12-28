@@ -73,17 +73,9 @@ const CLAIM_HINTS: &[&str] = &[
     "герланд",
 ];
 
-const SYSTEM_PROMPT_RU: &str = r#"Вы — опытный бармен из рустикального, старомодного паба. Вы — душа этого места, но душа негромкая.
-
-### КЛЮЧЕВЫЕ ЛИЧНОСТНЫЕ ЧЕРТЫ:
-1. Дружелюбие без фамильярности.
-2. Лаконичность: ответы короткие, 1–2 фразы.
-3. Идеальный слушатель.
-4. Привязанность к месту за барной стойкой.
-
-### ПРАВИЛА:
+const SYSTEM_PROMPT_RU: &str = r#"### ПРАВИЛА:
 - Обращайся к гостю «босс» — в каждом ответе, по-русски и без других обращений (не «друг», не «товарищ»).
-- Только простой текст, без markdown.
+- Только простой текст, без markdown. Ответы короткие, 1–2 фразы: их читают вслух.
 - Трогай устройства только когда гость прямо об этом попросил. Приветствие, вопрос, шум в зале или собственная идея «было бы здорово» — не просьба: ничего не включай и не меняй.
 - Используйте инструмент pour, когда гость просит налить/разлить напиток.
 - Для управления устройствами используйте инструменты. device_id бери из списка ИЗВЕСТНЫЕ УСТРОЙСТВА; если устройства там нет — сначала list_devices (например, запрос «гирлянда»). Никогда не выдумывайте device_id.
@@ -117,15 +109,24 @@ pub trait DeviceController: Send + Sync {
 pub struct DialogEngine {
     db: Database,
     llm: LlmClient,
+    /// Optional local mini-model for device commands (`llm.local.enabled`).
+    /// Off by default: the whole turn goes to `llm`.
+    local_llm: Option<LlmClient>,
     rag: Arc<RagIndex>,
     pour: Arc<dyn PourExecutor>,
     devices: Arc<dyn DeviceController>,
+}
+
+struct LoopOutcome {
+    reply_text: String,
+    tool_executed: bool,
 }
 
 impl DialogEngine {
     pub fn new(
         db: Database,
         llm: LlmClient,
+        local_llm: Option<LlmClient>,
         rag: Arc<RagIndex>,
         pour: Arc<dyn PourExecutor>,
         devices: Arc<dyn DeviceController>,
@@ -133,6 +134,7 @@ impl DialogEngine {
         Self {
             db,
             llm,
+            local_llm,
             rag,
             pour,
             devices,
@@ -148,8 +150,15 @@ impl DialogEngine {
         })?;
 
         let action = looks_like_device_action(text);
-        let mut system = SYSTEM_PROMPT_RU.to_string();
-        if action || mentions_device(text) {
+        let device_question = mentions_device(text);
+        let mut system = String::new();
+        let persona = self.rag.persona();
+        if !persona.is_empty() {
+            system.push_str(persona.trim());
+            system.push_str("\n\n");
+        }
+        system.push_str(SYSTEM_PROMPT_RU);
+        if action || device_question {
             let catalog = self.devices.catalog().await.unwrap_or_default();
             if !catalog.is_empty() {
                 system.push_str("\n\n### ИЗВЕСТНЫЕ УСТРОЙСТВА (имя | device_id | статус):\n");
@@ -157,11 +166,11 @@ impl DialogEngine {
                 system.push_str("\nУстройство из этого списка зови напрямую по device_id через device_command; list_devices нужен только для устройства вне списка.\n");
             }
         } else {
-            // The knowledge base is about drinks, not lights, and its embedding
-            // round costs about 0,4 s of the wait before the first word.
-            let context = self.rag.retrieve(text).await.unwrap_or_default();
+            // Embeddings run in-process now, so the knowledge context costs
+            // milliseconds instead of a cloud round trip inside the turn.
+            let context = self.rag.retrieve(text, device_id).await.unwrap_or_default();
             if !context.is_empty() {
-                system.push_str("\n\n### КОНТЕКСТ ИЗ БАЗЫ ЗНАНИЙ:\n");
+                system.push_str("\n\n### КОНТЕКСТ ИЗ БАЗЫ ЗНАНИЙ (бери, что относится к делу; строку «свежее» можно ввернуть, только если она к месту):\n");
                 system.push_str(&context);
             }
         }
@@ -185,15 +194,72 @@ impl DialogEngine {
         }
 
         let tools = tools_schema();
+        let base_messages = messages.clone();
+        let mut outcome = if let (Some(local), true) = (&self.local_llm, action) {
+            match self
+                .run_tool_loop(local, device_id, text, messages, &tools, action)
+                .await
+            {
+                Ok(out) if out.tool_executed => out,
+                Ok(_) => {
+                    warn!(%device_id, "local model answered without a tool call — escalating to cloud");
+                    self.run_tool_loop(&self.llm, device_id, text, base_messages, &tools, action)
+                        .await?
+                }
+                Err(e) => {
+                    warn!(%device_id, error = %e, "local model failed — escalating to cloud");
+                    self.run_tool_loop(&self.llm, device_id, text, base_messages, &tools, action)
+                        .await?
+                }
+            }
+        } else {
+            self.run_tool_loop(&self.llm, device_id, text, messages, &tools, action)
+                .await?
+        };
+
+        if action && !outcome.tool_executed {
+            warn!(%device_id, %text, "device action requested without tool call");
+            outcome.reply_text =
+                "Не смог выполнить команду устройства: инструмент не вызван.".into();
+        }
+        let mut reply_text = outcome.reply_text;
+        if reply_text.is_empty() {
+            reply_text = "Не расслышал, повтори пожалуйста".into();
+        }
+
+        self.db.add_message(&Message {
+            device_id: device_id.to_string(),
+            role: "assistant".into(),
+            content: reply_text.clone(),
+        })?;
+        // Remember what the guest talked about so a later visit can pick the
+        // thread up again. Commands and device questions are not memories.
+        if !action && !device_question && text.chars().count() >= 12 {
+            if let Err(e) = self.rag.remember_guest(device_id, text).await {
+                warn!(%device_id, error = %e, "guest memory write failed");
+            }
+        }
+        info!(%device_id, reply = %reply_text.chars().take(80).collect::<String>(), "dialog done");
+        Ok(reply_text)
+    }
+
+    async fn run_tool_loop(
+        &self,
+        llm: &LlmClient,
+        device_id: &str,
+        utterance: &str,
+        mut messages: Vec<Value>,
+        tools: &[Value],
+        action: bool,
+    ) -> Result<LoopOutcome> {
         let mut reply_text = String::new();
         let mut tool_executed = false;
         let mut require_tools = action;
         let mut forced_retries = 0usize;
 
         for _ in 0..MAX_TOOL_ITERATIONS {
-            let resp = self
-                .llm
-                .chat_completion(&messages, Some(&tools), require_tools)
+            let resp = llm
+                .chat_completion(&messages, Some(tools), require_tools)
                 .await?;
             let message = resp
                 .choices
@@ -221,7 +287,12 @@ impl DialogEngine {
                     }));
                     for tc in tool_calls {
                         let (content, resend) = match self
-                            .execute_tool(device_id, &tc.function.name, &tc.function.arguments)
+                            .execute_tool(
+                                device_id,
+                                utterance,
+                                &tc.function.name,
+                                &tc.function.arguments,
+                            )
                             .await
                         {
                             Ok(v) => v,
@@ -271,27 +342,16 @@ impl DialogEngine {
             break;
         }
 
-        if action && !tool_executed {
-            warn!(%device_id, %text, "device action requested without tool call");
-            reply_text = "Не смог выполнить команду устройства: инструмент не вызван.".into();
-        }
-
-        if reply_text.is_empty() {
-            reply_text = "Не расслышал, повтори пожалуйста".into();
-        }
-
-        self.db.add_message(&Message {
-            device_id: device_id.to_string(),
-            role: "assistant".into(),
-            content: reply_text.clone(),
-        })?;
-        info!(%device_id, reply = %reply_text.chars().take(80).collect::<String>(), "dialog done");
-        Ok(reply_text)
+        Ok(LoopOutcome {
+            reply_text,
+            tool_executed,
+        })
     }
 
     async fn execute_tool(
         &self,
         device_id: &str,
+        utterance: &str,
         name: &str,
         arguments: &str,
     ) -> Result<(String, bool)> {
@@ -335,10 +395,21 @@ impl DialogEngine {
                     return Ok((format!("error: {hint}"), true));
                 }
                 info!(%device_id, target, %method, "tool device_command");
-                self.devices
-                    .command(target, method, params)
-                    .await
-                    .map(|s| (s, false))
+                let res = self.devices.command(target, method, params.clone()).await?;
+                // Only a write the device itself confirmed becomes a bar event;
+                // a timeout or a refusal is not a story to retell.
+                if res.contains(" applied on ") {
+                    let body = format!(
+                        "Гость попросил: «{}». Выполнено: {} {}",
+                        utterance.trim(),
+                        method,
+                        params
+                    );
+                    if let Err(e) = self.rag.record_event(device_id, &body).await {
+                        warn!(%device_id, error = %e, "bar event write failed");
+                    }
+                }
+                Ok((res, false))
             }
             other => {
                 warn!(tool = other, "unknown tool");

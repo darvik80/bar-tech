@@ -1,5 +1,28 @@
 # Changelog
 
+## 2026-12-28 — knowledge base
+
+### Changed
+
+- Embeddings moved off the cloud to `fastembed` running in-process on CPU, chosen in `rag.embedding` (`engine: fastembed | gemini`, `model`, `cache_dir`); `gemini` still routes through `llm.base_url`. The e5 default (`multilingual-e5-small`) needs no API key, and its cosine cut-off defaults to `0.83` (Gemini keeps `0.1`).
+- SQLite is the source of truth for the knowledge base: `kb_doc` holds the documents, `rag_chunk` their derived vectors keyed by content hash plus embedder model, and `told` what a device has already heard. `data/knowledge/*.md` is imported once as a seed and later edits to those files never overwrite the database.
+- Reindex is incremental: unchanged chunks keep their vectors, a changed chunk re-embeds alone, and switching the embedding model re-embeds everything under the new model id. The legacy `rag_chunk` table is dropped and rebuilt on first open.
+- FAQ bullets are indexed one item per chunk, and rotation kinds (joke, phrase, story) stay out of similarity retrieval: before, one question pulled four jokes into the prompt at once. The e5 cut-off was calibrated on live bar queries (`0.83` separates facts from chit-chat; closing-hours, toilet and card answers score 0.85–0.89).
+- Jokes, phrases and stories are picked fresh for every chat turn (one per turn, never repeating to the same device until all were told, then recycling the oldest) instead of relying on similarity alone.
+- The barista's persona lives in the knowledge base (`kind: persona`) and is appended to the system prompt; the built-in prompt keeps only the rules.
+- A chat turn remembers what the guest said (`kind: guest`, scoped to the device, pruned to 200 per device and aged out by `db.retention_days`), and a device command that actually applied is recorded as `kind: event` for the device.
+- The embedding model loads in a background task after HTTP, MQTT and UDP are already up: the process starts in ~40 ms and logs `rag ready` with `elapsed_ms` (~5 s in a debug build) once the ONNX session is loaded and reindexed. Until then retrieval serves rotation items only and `/v1/rag/reload` answers with an error.
+
+### Added
+
+- `GET /v1/knowledge` lists documents; `POST /v1/knowledge` upserts one (`kind`, `title`, `body`, `tags`, `scope`) and indexes it at once. `POST /v1/rag/reload` now returns reindex stats (`seeded`, `docs`, `chunks`, `embedded`, `reused`, `removed`, `failed`).
+- Optional local mini-model for device commands in `llm.local` (off by default): when enabled, device-action turns try the local llama-server first and fall back to the cloud model on error, timeout or a missing tool call; conversation turns always stay on the cloud model.
+- Seed corpus for the bar: `persona.md`, `jokes.md`, `stories.md`, `phrases.md` next to the existing `menu.md` and `faq.md`.
+
+### Why
+
+Every reindex used to pay for cloud embeddings of the whole corpus, and editing a single FAQ line meant paying again for everything. Vectors are derived data the bar can compute locally in a couple of seconds on its own CPU, so they no longer depend on an API key or a network round trip at startup. Keeping documents, vectors and delivery history in SQLite lets a guest be remembered across turns and lets a joke stop repeating once told, which a read-only markdown seed could not do.
+
 ## 2026-12-28
 
 ### Changed

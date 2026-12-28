@@ -86,15 +86,23 @@ llm:
   # Gemini only — thinking budget: none|minimal|low|medium|high.
   # reasoning_effort: "minimal"
   #
+  # Optional local mini-model for simple device commands (Qwen3-4B in
+  # llama-server). Off by default: every turn goes to the cloud model above.
+  # When on: device-command turns try the local model first and escalate to
+  # the cloud model on error, timeout or a missing tool call. Conversation
+  # turns always stay on the cloud model.
+  local:
+    enabled: false
+    base_url: "http://127.0.0.1:8080/v1"
+    model: "local"
+    timeout_sec: 20
+  #
   # Gemini cloud variant:
   # base_url: "https://generativelanguage.googleapis.com/v1beta/openai"
   # api_key_env: GEMINI_API_KEY
   # api_key: "AIza..."            # or paste the key here instead
   # model: "gemini-flash-lite-latest"
   # provider: "gemini"
-  # Then point rag.embed_model at a Gemini embedding model
-  # (e.g. "gemini-embedding-001") or embedding calls keep going to the
-  # OpenAI-shaped model name.
   # Optional: local llama-server paths/options for scripts/install-ai.ps1
   # (bar-core and restart-ai.ps1 both ignore this block; the local LLM is no
   # longer started by restart-ai.ps1 — see llm.provider above).
@@ -108,9 +116,20 @@ llm:
 rag:
   knowledge_dir: "data/knowledge"
   top_k: 4
-  embed_model: "text-embedding-3-small"
   chunk_size: 800
   chunk_overlap: 100
+  # Vectors: fastembed runs a small multilingual ONNX model in-process (CPU,
+  # no API key, model cached under cache_dir after a one-time download).
+  # engine: gemini calls the cloud `llm` endpoint's /embeddings with `model`
+  # (e.g. "gemini-embedding-001") instead.
+  embedding:
+    engine: fastembed
+    model: "multilingual-e5-small"   # or multilingual-e5-base / -large
+    cache_dir: "data/models"
+  # min_score: 0.83   # cosine cut-off; 0.83 for e5, 0.1 for gemini
+  # kmd files in knowledge_dir are imported once as the starting corpus (kinds
+  # menu/faq/persona/joke/story/phrase); after that SQLite is the source of
+  # truth and POST /v1/knowledge adds or replaces docs.
 
 db:
   path: "data/bar-core.db"
