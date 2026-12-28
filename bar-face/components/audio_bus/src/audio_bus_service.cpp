@@ -16,22 +16,22 @@ static constexpr char TAG[] = "audio";
 
 // ── I2S pin mapping (ES8311 audio codec - shared duplex bus) ───────────
 
-static constexpr gpio_num_t kI2sMclk = static_cast<gpio_num_t>(CONFIG_EMBED_AUDIO_I2S_MCLK);
-static constexpr gpio_num_t kI2sBck  = static_cast<gpio_num_t>(CONFIG_EMBED_AUDIO_I2S_BCK);
-static constexpr gpio_num_t kI2sWs   = static_cast<gpio_num_t>(CONFIG_EMBED_AUDIO_I2S_WS);
-static constexpr gpio_num_t kI2sDout = static_cast<gpio_num_t>(CONFIG_EMBED_AUDIO_I2S_DOUT);
-static constexpr gpio_num_t kI2sDin  = static_cast<gpio_num_t>(CONFIG_EMBED_AUDIO_I2S_DIN);
-static constexpr int        kAmpEn   = CONFIG_EMBED_AUDIO_AMP_EN_GPIO;
+static constexpr gpio_num_t kI2sMclk = static_cast<gpio_num_t>(CONFIG_BAR_FACE_AUDIO_I2S_MCLK);
+static constexpr gpio_num_t kI2sBck  = static_cast<gpio_num_t>(CONFIG_BAR_FACE_AUDIO_I2S_BCK);
+static constexpr gpio_num_t kI2sWs   = static_cast<gpio_num_t>(CONFIG_BAR_FACE_AUDIO_I2S_WS);
+static constexpr gpio_num_t kI2sDout = static_cast<gpio_num_t>(CONFIG_BAR_FACE_AUDIO_I2S_DOUT);
+static constexpr gpio_num_t kI2sDin  = static_cast<gpio_num_t>(CONFIG_BAR_FACE_AUDIO_I2S_DIN);
+static constexpr int        kAmpEn   = CONFIG_BAR_FACE_AUDIO_AMP_EN_GPIO;
 
 // ── Codec control (I2C) ───────────────────────────────────────────────
 
-static constexpr gpio_num_t kI2cSda  = static_cast<gpio_num_t>(CONFIG_EMBED_AUDIO_I2C_SDA);
-static constexpr gpio_num_t kI2cScl  = static_cast<gpio_num_t>(CONFIG_EMBED_AUDIO_I2C_SCL);
-static constexpr uint8_t    kCodecAddr = CONFIG_EMBED_AUDIO_CODEC_ADDR;
-static constexpr int        kMicGainDb = CONFIG_EMBED_AUDIO_MIC_GAIN_DB;
-static constexpr uint8_t    kDacVolume = CONFIG_EMBED_AUDIO_DAC_VOLUME;
+static constexpr gpio_num_t kI2cSda  = static_cast<gpio_num_t>(CONFIG_BAR_FACE_AUDIO_I2C_SDA);
+static constexpr gpio_num_t kI2cScl  = static_cast<gpio_num_t>(CONFIG_BAR_FACE_AUDIO_I2C_SCL);
+static constexpr uint8_t    kCodecAddr = CONFIG_BAR_FACE_AUDIO_CODEC_ADDR;
+static constexpr int        kMicGainDb = CONFIG_BAR_FACE_AUDIO_MIC_GAIN_DB;
+static constexpr uint8_t    kDacVolume = CONFIG_BAR_FACE_AUDIO_DAC_VOLUME;
 
-namespace embed::audio {
+namespace bar::audio {
 
 // ── Duplex I2S init ────────────────────────────────────────────────────
 
@@ -180,17 +180,19 @@ bool AudioBusService::adjustDacVolume(int delta) {
 
 // ── Service lifecycle ──────────────────────────────────────────────────
 
-void AudioBusService::start() {
+bool AudioBusService::init() noexcept {
     ESP_LOGI(TAG, "audio bus starting...");
 
+    // A dead codec must not take the platform session down: bring_up() aborts the
+    // chain on false, so the bus reports "not ready" and the app runs without it.
     if (!initDuplexI2s()) {
-        ESP_LOGE(TAG, "duplex I2S init failed");
-        return;
+        ESP_LOGE(TAG, "duplex I2S init failed - audio off");
+        return true;
     }
 
     if (!initCodec()) {
-        ESP_LOGE(TAG, "codec init failed");
-        return;
+        ESP_LOGE(TAG, "codec init failed - audio off");
+        return true;
     }
 
     // Enable amplifier
@@ -204,9 +206,10 @@ void AudioBusService::start() {
     }
 
     ESP_LOGI(TAG, "audio bus ready");
+    return true;
 }
 
-void AudioBusService::stop() {
+void AudioBusService::stop() noexcept {
     // Mute DAC and disable amplifier
     es8311_set_dac_mute(true);
     if (kAmpEn >= 0) {
@@ -283,4 +286,4 @@ bool AudioBusService::speak(const char* pinyin) {
     return false;
 }
 
-} // namespace embed::audio
+} // namespace bar::audio

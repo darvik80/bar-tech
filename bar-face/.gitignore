@@ -21,3 +21,7 @@ components/voice_detection/include/voice_detection/wakeword_weights.bin
 # OS
 .DS_Store
 Thumbs.db
+
+# Local platform credentials and private bench CA (see CMakeLists.txt).
+sdkconfig.defaults.local
+main/certs/local_ca.pem*

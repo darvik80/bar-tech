@@ -1,8 +1,7 @@
 #include "wav_play.hpp"
 
 #include "audio_bus/audio_bus_service.hpp"
-#include "embed/bytes.hpp"
-#include "embed/heap.hpp"
+#include "bar_support/mem.hpp"
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -41,7 +40,7 @@ const uint8_t* profileSpeakWav(size_t* outSize) {
 #endif
 }
 
-bool playWavOnBus(embed::audio::AudioBusService* bus, std::span<const uint8_t> wav) {
+bool playWavOnBus(bar::audio::AudioBusService* bus, std::span<const uint8_t> wav) {
     const uint8_t* data = wav.data();
     const size_t size = wav.size();
     if (!bus || !bus->isReady() || wav.empty() || size < 44) {
@@ -101,7 +100,7 @@ bool playWavOnBus(embed::audio::AudioBusService* bus, std::span<const uint8_t> w
     if (bytesPerFrame == 0 || pcmLen < bytesPerFrame) return false;
     const size_t srcFrames = pcmLen / bytesPerFrame;
 
-    embed::bytes monoStore = embed::bytes::alloc(srcFrames * sizeof(int16_t));
+    bar::Bytes monoStore = bar::Bytes::alloc(srcFrames * sizeof(int16_t));
     if (!monoStore) {
         ESP_LOGE(TAG, "OOM src frames=%u", static_cast<unsigned>(srcFrames));
         return false;
@@ -130,7 +129,7 @@ bool playWavOnBus(embed::audio::AudioBusService* bus, std::span<const uint8_t> w
     const int dstRate = bus->sampleRate();
     int16_t*  out     = mono;
     size_t    outN    = srcFrames;
-    embed::bytes resampleStore;
+    bar::Bytes resampleStore;
 
     if (static_cast<int>(sampleRate) != dstRate) {
         outN = static_cast<size_t>(
@@ -139,7 +138,7 @@ bool playWavOnBus(embed::audio::AudioBusService* bus, std::span<const uint8_t> w
         if (outN == 0) {
             return false;
         }
-        resampleStore = embed::bytes::alloc(outN * sizeof(int16_t));
+        resampleStore = bar::Bytes::alloc(outN * sizeof(int16_t));
         if (!resampleStore) {
             ESP_LOGE(TAG, "OOM resample %u", static_cast<unsigned>(outN));
             return false;
@@ -175,7 +174,7 @@ bool playWavOnBus(embed::audio::AudioBusService* bus, std::span<const uint8_t> w
     return ok;
 }
 
-bool playProfileSpeakOnBus(embed::audio::AudioBusService* bus) {
+bool playProfileSpeakOnBus(bar::audio::AudioBusService* bus) {
     size_t n = 0;
     const uint8_t* data = profileSpeakWav(&n);
 #if defined(CONFIG_BAR_FACE_PROFILE_CAT)

@@ -1,13 +1,13 @@
 #pragma once
 
-#include "embed/rtos.hpp"
+#include "bar_support/rtos.hpp"
 
 #include <cstdint>
 #include <cstddef>
 #include <span>
 #include <lwip/sockets.h>
 
-namespace embed::audio {
+namespace bar::audio {
 
 // ── UDP audio packet protocol ──────────────────────────────────────────
 //
@@ -118,10 +118,10 @@ private:
     struct sockaddr_in serverAddr_ {};
 
     // Receive task
-    embed::Task recvTask_;
+    bar::Task recvTask_;
     volatile bool running_   = false;
 
-    // Receive buffer (PSRAM when CONFIG_EMBED_PREFER_PSRAM + SPIRAM)
+    // Receive buffer (PSRAM when bar::preferPsram(): CONFIG_COGITOR_PREFER_PSRAM + SPIRAM)
     static constexpr size_t kRxBufferSize = 2048;
     uint8_t*    rxBuffer_    = nullptr;
 
@@ -130,4 +130,4 @@ private:
     void*            responseCtx_ = nullptr;
 };
 
-} // namespace embed::audio
+} // namespace bar::audio

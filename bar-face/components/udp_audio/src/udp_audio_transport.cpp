@@ -1,6 +1,6 @@
 #include "udp_audio/udp_audio_transport.hpp"
 
-#include "embed/heap.hpp"
+#include "bar_support/mem.hpp"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
@@ -15,7 +15,7 @@
 
 static constexpr char TAG[] = "udp";
 
-namespace embed::audio {
+namespace bar::audio {
 
 // ── Destructor ──────────────────────────────────────────────────────────
 
@@ -66,7 +66,7 @@ bool UdpAudioTransport::init() {
 
     if (!rxBuffer_) {
         rxBuffer_ = static_cast<uint8_t*>(
-            embed::heap::callocPreferPsram(1, kRxBufferSize));
+            bar::callocPreferPsram(1, kRxBufferSize));
         if (!rxBuffer_) {
             ESP_LOGE(TAG, "rx buffer alloc failed (%zu bytes)", kRxBufferSize);
             ::close(sock_);
@@ -185,7 +185,7 @@ uint16_t UdpAudioTransport::open(const char* serverIp, uint16_t port,
 
     if (!rxBuffer_) {
         rxBuffer_ = static_cast<uint8_t*>(
-            embed::heap::callocPreferPsram(1, kRxBufferSize));
+            bar::callocPreferPsram(1, kRxBufferSize));
         if (!rxBuffer_) {
             ESP_LOGE(TAG, "rx buffer alloc failed (%zu bytes)", kRxBufferSize);
             ::close(sock_);
@@ -214,16 +214,16 @@ void UdpAudioTransport::startReceive() {
     }
 
     running_ = true;
-    constexpr int kStack = CONFIG_EMBED_UDP_AUDIO_RECV_TASK_STACK;
-    recvTask_ = embed::Task::create(
+    constexpr int kStack = CONFIG_BAR_FACE_UDP_AUDIO_RECV_TASK_STACK;
+    recvTask_ = bar::Task::create(
         receiveTaskEntry, "udp_audio_rx", kStack, this, 6);
     if (!recvTask_) {
         ESP_LOGE(TAG, "receive task create FAILED (stack=%d)", kStack);
         running_ = false;
         return;
     }
-    ESP_LOGI(TAG, "receive task started (stack=%d prefer_psram=%d handle=%p)",
-             kStack, (int)recvTask_.usesPsramStack(), recvTask_.get());
+    ESP_LOGI(TAG, "receive task started (stack=%d handle=%p)",
+             kStack, recvTask_.get());
 }
 
 // ── stop ────────────────────────────────────────────────────────────────
@@ -246,7 +246,7 @@ void UdpAudioTransport::stop() {
     }
 
     if (rxBuffer_) {
-        embed::heap::free(rxBuffer_);
+        bar::free(rxBuffer_);
         rxBuffer_ = nullptr;
     }
 
@@ -266,7 +266,7 @@ void UdpAudioTransport::sendFrame(std::span<const uint8_t> payload, uint8_t flag
     uint8_t stackBuf[kHeaderSize + kMaxOpusPacket];
     uint8_t* buf = (pktLen <= sizeof(stackBuf))
                        ? stackBuf
-                       : static_cast<uint8_t*>(embed::heap::mallocPreferPsram(pktLen));
+                       : static_cast<uint8_t*>(bar::mallocPreferPsram(pktLen));
     if (!buf) {
         ESP_LOGE(TAG, "alloc failed for %zu byte packet", pktLen);
         return;
@@ -308,7 +308,7 @@ void UdpAudioTransport::sendFrame(std::span<const uint8_t> payload, uint8_t flag
                  framesSent_, len, flags, sent);
     }
 
-    if (buf != stackBuf) embed::heap::free(buf);
+    if (buf != stackBuf) bar::free(buf);
 }
 
 // ── sendPreRoll ─────────────────────────────────────────────────────────
@@ -446,4 +446,4 @@ bool UdpAudioTransport::validateRecvSeq(uint16_t seq) {
     return true;
 }
 
-} // namespace embed::audio
+} // namespace bar::audio

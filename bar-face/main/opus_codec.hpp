@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <span>
 
-namespace embed::audio {
+namespace bar::audio {
 
 /// Thin RAII wrapper around libopus encoder + decoder.
 ///
@@ -47,4 +47,4 @@ private:
     void* decoder_ = nullptr;  ///< OpusDecoder*
 };
 
-} // namespace embed::audio
+} // namespace bar::audio

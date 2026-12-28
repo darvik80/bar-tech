@@ -3,9 +3,9 @@
 #include <cstdint>
 #include <cstddef>
 
-#include "embed/service.hpp"
+#include "cogitor/app/service.hpp"
 
-namespace embed::audio {
+namespace bar::audio {
 
 /// Единый владелец duplex I2S шины для ES8311 аудиокодека.
 ///
@@ -14,13 +14,15 @@ namespace embed::audio {
 /// VoiceDetectionService и другие потребители используют этот сервис вместо
 /// независимых I2S-контроллеров, что устраняет конфликт GPIO и обеспечивает
 /// единую тактовую область для ES8311.
-class AudioBusService : public embed::Service {
+class AudioBusService final : public cogitor::app::Service {
 public:
     AudioBusService() = default;
-    const char* serviceName() const override { return "AudioBusService"; }
+    const char* name() const noexcept override { return "AudioBusService"; }
 
-    void start() override;
-    void stop() override;
+    /// Brings up the duplex I2S port, the ES8311 codec and the amplifier.
+    /// false means the bus is unusable (isReady() stays false).
+    bool init() noexcept override;
+    void stop() noexcept override;
 
     /// Воспроизвести PCM-сэмплы (16-bit signed, mono).
     /// Блокирующий вызов - ждёт завершения записи в DMA-буфер.
@@ -73,4 +75,4 @@ private:
     static constexpr int kSampleRate = 16000;
 };
 
-} // namespace embed::audio
+} // namespace bar::audio

@@ -1,6 +1,6 @@
-menu "Embed — Voice Detection"
+menu "Bar-face — Voice Detection"
 
-    config EMBED_VOICE_DETECTION_FEED_TASK_STACK
+    config BAR_FACE_VD_FEED_TASK_STACK
         int "Feed task stack size (bytes)"
         default 16384
         range 4096 32768
@@ -8,41 +8,60 @@ menu "Embed — Voice Detection"
             Stack size for the AudioBus → AFE feed task.
             Must accommodate queue ops for encode task (~1KB extra).
 
-    config EMBED_VOICE_DETECTION_FETCH_TASK_STACK
+    config BAR_FACE_VD_FETCH_TASK_STACK
         int "Fetch task stack size (bytes)"
         default 8192
         range 2048 16384
         help
             Stack size for the AFE fetch / detection task.
 
-    config EMBED_VOICE_DETECTION_STATUS_LED
+    config BAR_FACE_VD_MIN_ENERGY_DBFS
+        int "Minimum VAD energy (dBFS)"
+        default -35
+        range -100 0
+        help
+            Average pre-AGC frame energy required before a VAD speech frame
+            is emitted. WebRTC VAD is still active, but esp-sr applies its
+            own energy gate only to a VAD model; this option also rejects
+            low-level board noise.
+
+    config BAR_FACE_VD_ENERGY_WINDOW_FRAMES
+        int "VAD energy averaging window (fetch frames)"
+        default 5
+        range 1 32
+        help
+            Exponential-average window used with BAR_FACE_VD_MIN_ENERGY_DBFS.
+            One AFE fetch frame is 32 ms; a longer window rejects short noise
+            peaks but delays the first speech frame by the same amount.
+
+    config BAR_FACE_VD_STATUS_LED
         int "Status LED GPIO"
         default 46
         range -1 48
         help
             GPIO for the status LED (-1 = none). GPIO 46 — LED.
 
-    config EMBED_VOICE_DETECTION_ENABLE_MN
+    config BAR_FACE_VD_ENABLE_MN
         bool "Enable MultiNet command-word recognizer"
         default n
         help
             Builds an FST from MN_COMMAND at boot (stack-heavy; can panic
             on main task). Phase1 needs only WakeNet — leave off.
 
-    config EMBED_VOICE_DETECTION_MN_COMMAND
+    config BAR_FACE_VD_MN_COMMAND
         string "MultiNet command word"
         default "HEY VITALYA"
-        depends on EMBED_VOICE_DETECTION_ENABLE_MN
+        depends on BAR_FACE_VD_ENABLE_MN
         help
             Command phrase recognized by ESP-SR MultiNet.
             Use uppercase English letters/spaces.
             The model tokenizes this string into phonemes at startup.
 
-    config EMBED_VOICE_DETECTION_MN_THRESHOLD
+    config BAR_FACE_VD_MN_THRESHOLD
         int "MultiNet detection threshold (0-99)"
         default 20
         range 0 99
-        depends on EMBED_VOICE_DETECTION_ENABLE_MN
+        depends on BAR_FACE_VD_ENABLE_MN
         help
             Detection probability threshold (percentage).
             Lower = more sensitive, higher = fewer false triggers.

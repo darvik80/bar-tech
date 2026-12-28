@@ -1,7 +1,7 @@
 #include "pwm_speaker.hpp"
 #include "wav_play.hpp"
 
-#include "embed/heap.hpp"
+#include "bar_support/mem.hpp"
 #include "driver/ledc.h"
 #include "esp_err.h"
 #include "esp_heap_caps.h"
@@ -161,7 +161,7 @@ bool PwmSpeaker::playWav(const uint8_t* data, size_t size) {
 
     // Decode to mono int16 (heap - short FX only).
     auto* mono = static_cast<int16_t*>(
-        embed::heap::mallocPreferPsram(frames * sizeof(int16_t)));
+        bar::mallocPreferPsram(frames * sizeof(int16_t)));
     if (!mono) {
         ESP_LOGE(TAG, "wav: OOM %u frames", static_cast<unsigned>(frames));
         return false;
@@ -191,7 +191,7 @@ bool PwmSpeaker::playWav(const uint8_t* data, size_t size) {
              static_cast<unsigned>(sampleRate), bits, channels,
              static_cast<unsigned>(frames));
     const bool ok = playPcm16(mono, frames, static_cast<int>(sampleRate));
-    embed::heap::free(mono);
+    bar::free(mono);
     return ok;
 }
 

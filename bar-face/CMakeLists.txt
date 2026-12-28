@@ -16,25 +16,21 @@ set(SDKCONFIG_DEFAULTS "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.defaults" "${_BF_BOA
 if(EXISTS "${_LOG_DEFAULTS}")
     list(INSERT SDKCONFIG_DEFAULTS 0 "${_LOG_DEFAULTS}")
 endif()
+# Last layer wins: an untracked sdkconfig.defaults.local carries the live platform
+# host and device credentials, so they never reach the repository.
+set(_BF_LOCAL_DEFAULTS "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.defaults.local")
+if(EXISTS "${_BF_LOCAL_DEFAULTS}")
+    list(APPEND SDKCONFIG_DEFAULTS "${_BF_LOCAL_DEFAULTS}")
+endif()
 message(STATUS "bar-face board=${BAR_FACE_BOARD} defaults=${SDKCONFIG_DEFAULTS}")
 
-# Local embed-dev monorepo: framework components + vendored third_party + netbridge.
-set(_EF "${CMAKE_CURRENT_LIST_DIR}/../../embed-framework")
-set(EXTRA_COMPONENT_DIRS
-    "${_EF}/components"
-    "${_EF}/third_party"
-    "${CMAKE_CURRENT_LIST_DIR}/../../netbridge/hosts/esp32"
-)
+# Cogitor IoT SDK arrives as managed components (see main/idf_component.yml), so
+# no EXTRA_COMPONENT_DIRS are needed: components/ holds only bar-face code.
 
-# Only main + transitive deps (skip unused embed_ble / alicloud / …).
+# Only main + transitive deps (skip unused local components).
 set(COMPONENTS main)
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
-
-# ESP-IDF 6 / GCC 15: embed-framework triggers these as -Werror.
-# Keep as warnings, do not fail the build.
-idf_build_set_property(COMPILE_OPTIONS "-Wno-error=unused-result" APPEND)
-idf_build_set_property(COMPILE_OPTIONS "-Wno-error=missing-field-initializers" APPEND)
 
 # Suppress ESP-IDF internal component warnings
 idf_build_set_property(COMPILE_OPTIONS "-w" APPEND)

@@ -4,7 +4,7 @@ idf_component_register(
     INCLUDE_DIRS
         "include"
     REQUIRES
-        embed
+        bar_support
         log
         freertos
         esp_netif

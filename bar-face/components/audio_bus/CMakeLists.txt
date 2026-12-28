@@ -5,8 +5,8 @@ idf_component_register(
     INCLUDE_DIRS
         "include"
     REQUIRES
-        embed
-        embed_core
+        bar_support
+        cogitor-core
     PRIV_REQUIRES
         esp_driver_i2s
         esp_driver_i2c

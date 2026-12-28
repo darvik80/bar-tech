@@ -1,24 +1,86 @@
 #pragma once
 
+/// VOL+/VOL- keys and the volume HUD, AI board only.
+///
+/// embed-framework had a ButtonService with slot-based events; the SDK has no
+/// button layer, so this polls two input pins from the Loop and keeps the same
+/// press-and-hold repeat the old service gave. The HUD itself is unchanged: it
+/// reads the panel's soft framebuffer back and blends a glass strip over it.
+///
+/// `showVolumeUi` is also the RPC path (vol+/vol-), hence the free functions.
+/// Everything here runs on the Loop thread.
+
 #include <cstdint>
 
-/// Subscribe to ButtonService for VOL+/VOL−. AI board only.
-void startVolumeButtons();
+#include "cogitor/app/service.hpp"
+#include "cogitor/core/loop.hpp"
+#include "cogitor/core/result.hpp"
+#include "cogitor/hal/esp32.hpp"
 
-/// GPIO for the AI board volume keys. Call before startAll().
-constexpr int kBarFaceVolUpGpio = 40;
-constexpr int kBarFaceVolDownGpio = 39;
-constexpr uint8_t kBarFaceVolUpId = 1;
-constexpr uint8_t kBarFaceVolDownId = 2;
+#include "bar_display/face_display.hpp"
 
-/// Draw volume strip on LCD (also used by RPC vol+/vol−).
-void showVolumeUi(uint8_t dacVolume);
+namespace bar {
 
-/// True while volume overlay should pause the face slideshow.
-bool volumeUiBlocking();
+namespace audio {
+class AudioBusService;
+}
 
-/// Once true after overlay ends - caller should redraw current face.
-bool volumeUiTakeRestore();
+/// Steps the platform RPC and the keys share with each press.
+constexpr int kVolStep = 8;
 
-/// Expire the overlay timer. Call from the face loop.
-void volumeUiPoll();
+/// AI board volume keys: active-low to GND, internal pull-up.
+constexpr int kVolUpGpio = 40;
+constexpr int kVolDownGpio = 39;
+
+/// How long the HUD keeps the bottom strip before the face is restored.
+constexpr uint32_t kOverlayMs = 1800;
+
+/// Paint the volume strip for a 0..255 DAC value and start the overlay window.
+void showVolumeUi(uint8_t dacVolume) noexcept;
+
+/// True while the overlay owns the bottom strip, so the face slideshow waits.
+bool volumeUiBlocking() noexcept;
+
+/// Consumes the one-shot "overlay just expired, redraw the face" flag.
+bool volumeUiTakeRestore() noexcept;
+
+class VolumeKeys final : public cogitor::app::Service {
+public:
+    static constexpr uint32_t kScanMs = 20;
+    static constexpr int kDebounceSamples = 2;
+    static constexpr uint32_t kRepeatAfterMs = 450;
+    static constexpr uint32_t kRepeatEveryMs = 180;
+
+    VolumeKeys(cogitor::Loop& loop, audio::AudioBusService& bus,
+               bar::display::FaceDisplay& face) noexcept;
+
+    const char* name() const noexcept override { return "volkeys"; }
+
+    bool init() noexcept override;
+    bool start() noexcept override;
+    void stop() noexcept override;
+
+private:
+    struct Key {
+        cogitor::hal::esp32::GpioPin pin;
+        int delta = 0;
+        bool stable = false;
+        int same = 0;
+        uint32_t nextMs = 0;
+    };
+
+    void scanAll() noexcept;
+    void expireOverlay() noexcept;
+    void scan(Key& key) noexcept;
+    void step(const Key& key) noexcept;
+
+    cogitor::Loop& loop_;
+    audio::AudioBusService& bus_;
+    bar::display::FaceDisplay& face_;
+    Key up_{cogitor::hal::esp32::GpioPin{kVolUpGpio}, kVolStep};
+    Key down_{cogitor::hal::esp32::GpioPin{kVolDownGpio}, -kVolStep};
+    cogitor::TimerId timer_id_ = 0;
+    bool configured_ = false;
+};
+
+} // namespace bar

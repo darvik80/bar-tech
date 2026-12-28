@@ -76,11 +76,12 @@ menu "Bar-face app"
 
         config BAR_FACE_MIN_SPEECH_MS_FOR_EOS
             int "Min VAD speech before END_OF_SPEECH (ms)"
-            default 800
+            default 300
             range 0 10000
             help
                 Natural EOS only after this much cumulative speaking. Short noise
-                flaps do not close the take.
+                flaps do not close the take. Below 300 ms real voice commands are
+                dropped: the board counts only frames past the energy gate.
 
         config BAR_FACE_SILENCE_BEFORE_EOS_MS
             int "Silence before END_OF_SPEECH (ms)"
@@ -143,6 +144,121 @@ menu "Bar-face app"
             int "Followup state timeout (seconds)"
             default 30
             range 5 120
+
+    endmenu
+
+    menu "Wi-Fi and Cogitor IoT"
+
+        config BAR_FACE_WIFI_SSID
+            string "Station SSID"
+            default "changeme"
+            help
+                Device is treated as pre-provisioned: no config portal, no
+                SoftAP. Flash credentials here or seed them with
+                `idf.py -D BAR_FACE_WIFI_SSID=...`.
+
+        config BAR_FACE_WIFI_PASSWORD
+            string "Station password"
+            default ""
+            help
+                Empty connects to an open network. WPA3-SAE needs the password
+                to be non-empty.
+
+        config BAR_FACE_IOT_HOST
+            string "MQTT broker host"
+            default "iot-mqtt.cogitor.dev"
+
+        config BAR_FACE_IOT_PORT
+            int "MQTT broker port"
+            default 8883
+            range 1 65535
+
+        config BAR_FACE_IOT_TLS
+            bool "Use TLS for the broker"
+            default y
+            help
+                Verified against the roots embedded from main/certs/cogitor_ca.pem,
+                plus main/certs/local_ca.pem when that untracked file exists. Both
+                Cogitor brokers are issued by a private CA, so the esp-idf bundle
+                (CONFIG_MBEDTLS_CERTIFICATE_BUNDLE) is not used here.
+
+        config BAR_FACE_IOT_KEEPALIVE_S
+            int "MQTT keep-alive seconds"
+            default 120
+            range 10 65535
+            help
+                The broker drops the session after 1.5x this without a packet.
+                Only the client side has to honour it; the SDK sends pings.
+
+        config BAR_FACE_METRICS_INTERVAL_MS
+            int "Telemetry reporting interval (ms)"
+            default 10000
+            range 1000 3600000
+            help
+                How often MetricsService publishes the device frame (uptime,
+                free heap, Wi-Fi). IotService reports its connect/ntp counters
+                on the SDK's own slower cadence.
+
+        config BAR_FACE_IOT_PRODUCT_ID
+            string "Platform product id (slug)"
+            default "Main"
+
+        config BAR_FACE_IOT_DEVICE_ID
+            string "Platform device id"
+            default "esp32-s3-ai"
+
+        config BAR_FACE_IOT_ACCESS_TOKEN
+            string "Device access token"
+            default ""
+            help
+                Provisioned per device by the platform and shown once at creation.
+                Set it in the untracked sdkconfig.defaults.local, never in a
+                committed defaults file. Empty keeps the session down.
+
+        choice BAR_FACE_IOT_TOPIC_STYLE
+            prompt "Topic style"
+            default BAR_FACE_IOT_TOPIC_SHORT
+            help
+                Cogitor IoT v1 topic layout. Short matches the current platform.
+
+            config BAR_FACE_IOT_TOPIC_SHORT
+                bool "Short (/v1/...)"
+
+            config BAR_FACE_IOT_TOPIC_FULL
+                bool "Full (/products/.../devices/...)"
+        endchoice
+
+    endmenu
+
+    config BAR_FACE_PANEL_PROBE
+        bool "Paint red via esp_lcd before the SDK panel init (diagnostic)"
+        default n
+        help
+            Runs the vendor ST7789 driver against the same pins for ~2.5 s at boot,
+            then releases the bus. Separates a panel that answers the vendor driver
+            from one that answers neither, which tells a display-port bug apart from
+            a dead link. Costs 2.5 s of boot time.
+
+    menu "Boot health"
+
+        config BAR_FACE_BOOT_LIMIT
+            int "Reboots before OTA rollback"
+            default 3
+            range 2 10
+            help
+                A new image has to reach "healthy" (Wi-Fi associated and the
+                face drawn) within BAR_FACE_HEALTHY_TIMEOUT_MS or the counter
+                increments. Hitting the limit rolls the slot back. Needs
+                CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE to have anything to
+                roll back to.
+
+        config BAR_FACE_HEALTHY_TIMEOUT_MS
+            int "Milliseconds to reach healthy before self-reboot"
+            default 60000
+            range 5000 600000
+            help
+                While the image is pending verification, a reboot is what makes
+                the bootloader fall back to the previous slot.
 
     endmenu
 

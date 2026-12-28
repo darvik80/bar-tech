@@ -44,7 +44,7 @@ SPI mode **3**, invert on, RGB order.
 
 | Role | GPIO |
 |------|------|
-| BOOT / portal | **0** |
+| BOOT (download only) | **0** |
 | VOL+ | **40** |
 | VOL− | **39** |
 

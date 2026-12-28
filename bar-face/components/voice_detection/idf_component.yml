@@ -3,5 +3,5 @@ dependencies:
     version: '>=5.5'
   espressif/esp-sr:
     version: '>=2.0.0'
-description: Voice detection service (wake word + VAD) for the embed framework
+description: Voice detection service (wake word + VAD) for the cogitor IoT SDK
 version: 1.0.0

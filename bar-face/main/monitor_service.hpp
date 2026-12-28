@@ -1,88 +1,120 @@
 #pragma once
 
-#include "embed/embed.hpp"
-#include "embed_core/wifi_service.hpp"
-#include "embed_core/metrics_service.hpp"
-#include "embed_mqtt/mqtt_service.hpp"
+/// Logs connectivity, platform session and resource state.
+///
+/// Replaces the embed-framework MonitorService, which hooked eight per-service
+/// signals. The SDK reports most of that itself (IotService logs connects,
+/// MetricsService publishes telemetry), so what is left worth printing is the
+/// link transitions, the wake word, and a slow periodic health line.
+///
+/// Runs entirely on the Loop thread.
+
+#include <cstdint>
+
+#include "cogitor/app/iot_service.hpp"
+#include "cogitor/app/service.hpp"
+#include "cogitor/core/loop.hpp"
+#include "cogitor/hal/system.hpp"
+
+#include "bar_support/rtos.hpp"
 #include "voice_detection/voice_detection_service.hpp"
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_system.h"
 
-/// Monitors and logs key system events: WiFi, MQTT, metrics, voice activity.
-class MonitorService : public embed::Service {
+namespace bar {
+
+class MonitorService final : public cogitor::app::Service {
 public:
-    const char* serviceName() const override { return "MonitorService"; }
+    static constexpr uint32_t kHealthPeriodMs = 30'000;
 
-    void start() override {
-        auto& reg = embed::ServiceRegistry::instance();
-        auto* wifi    = reg.getService<embed::WifiService>();
-        auto* metrics = reg.getService<embed::MetricsService>();
-        auto* mqtt    = reg.getService<embed::MqttService>();
-        auto* voice   = reg.getService<embed::audio::VoiceDetectionService>();
+    MonitorService(cogitor::Loop& loop, const cogitor::app::IotService& iot,
+                   audio::VoiceDetectionService* voice) noexcept
+        : loop_(loop), iot_(iot), voice_(voice)
+    {}
 
-        if (wifi) {
-            wifi_connected_slot_.connect(wifi->onConnected);
-            wifi_disconnected_slot_.connect(wifi->onDisconnected);
+    const char* name() const noexcept override { return "monitor"; }
+
+    bool start() noexcept override
+    {
+        net_up_sub_ = loop_.subscribe(cogitor::SystemEvent::NetUp,
+                                      cogitor::bind<&MonitorService::onNetUp>(this));
+        net_down_sub_ = loop_.subscribe(cogitor::SystemEvent::NetDown,
+                                        cogitor::bind<&MonitorService::onNetDown>(this));
+        if (net_up_sub_ == 0 || net_down_sub_ == 0) {
+            return false;
         }
-        if (metrics) metrics_slot_.connect(metrics->onMetricsCollected);
-        if (mqtt) {
-            mqtt_connected_slot_.connect(mqtt->onConnected);
-            mqtt_disconnected_slot_.connect(mqtt->onDisconnected);
-            mqtt_message_slot_.connect(mqtt->onMessage);
+        if (voice_ != nullptr && !voice_->onWakeWord.listen(&MonitorService::onWake, this)) {
+            ESP_LOGW(TAG, "no wake-word slot left");
         }
-        if (voice) {
-            wake_word_slot_.connect(voice->onWakeWord);
-            voice_activity_slot_.connect(voice->onVoiceActivity);
+        timer_id_ = loop_.add_timer(kHealthPeriodMs, true,
+                                    cogitor::bind<&MonitorService::healthLine>(this));
+        return timer_id_ != 0;
+    }
+
+    void stop() noexcept override
+    {
+        if (timer_id_ != 0) {
+            loop_.cancel_timer(timer_id_);
+            timer_id_ = 0;
         }
-        ESP_LOGI("Monitor", "slots connected: wifi=%d metrics=%d mqtt=%d voice=%d",
-                 wifi != nullptr, metrics != nullptr, mqtt != nullptr, voice != nullptr);
+        if (net_up_sub_ != 0) {
+            loop_.unsubscribe(net_up_sub_);
+            net_up_sub_ = 0;
+        }
+        if (net_down_sub_ != 0) {
+            loop_.unsubscribe(net_down_sub_);
+            net_down_sub_ = 0;
+        }
+        if (voice_ != nullptr) {
+            voice_->onWakeWord.ignore(&MonitorService::onWake);
+        }
     }
 
 private:
-    static void onWifiConnected(const embed::WifiConnected& msg, void* /*ctx*/) {
-        ESP_LOGI("Monitor", "WiFi CONNECTED, IP: %s", msg.ip.c_str());
+    void onNetUp(const cogitor::SystemEventData& data) noexcept
+    {
+        ESP_LOGI(TAG, "WiFi UP ip=%s", data.ip != nullptr ? data.ip : "?");
     }
 
-    static void onWifiDisconnected(const embed::WifiDisconnected& msg, void* /*ctx*/) {
-        ESP_LOGI("Monitor", "WiFi DISCONNECTED, reason=%u", msg.reason);
+    void onNetDown(const cogitor::SystemEventData&) noexcept
+    {
+        ESP_LOGI(TAG, "WiFi DOWN");
     }
 
-    static void onMetricsCollected(const embed::MetricsCollected& msg, void* /*ctx*/) {
-        ESP_LOGD("Monitor",
-                 "METRICS: cpu=%u%% heap=%u dram=%u/%u psram=%u uptime=%us wifi=%s",
-                 msg.cpuUsagePercent, msg.freeHeap, msg.freeDram, msg.totalDram,
-                 msg.freePsram, msg.uptimeSeconds,
-                 msg.wifiConnected ? "UP" : "DOWN");
+    static void onWake(const audio::WakeWordDetected& msg, void*) noexcept
+    {
+        ESP_LOGI(TAG, "wake word id=%u threshold=%d", static_cast<unsigned>(msg.wakeWordId),
+                 static_cast<int>(msg.threshold));
     }
 
-    static void onMqttConnected(const embed::MqttConnected& msg, void* /*ctx*/) {
-        ESP_LOGI("Monitor", "MQTT CONNECTED to %s", msg.brokerUri.c_str());
+    void healthLine() noexcept
+    {
+        const auto& stats = iot_.stats();
+        ESP_LOGI(TAG,
+                 "heap=%u dram=%u psram=%u uptime=%us net=%d online=%d "
+                 "up=%u down=%u retry=%u ntp=%u metrics=%u",
+                 static_cast<unsigned>(esp_get_free_heap_size()),
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+                 static_cast<unsigned>(cogitor::hal::uptime_s()),
+                 iot_.net_available() ? 1 : 0, iot_.online() ? 1 : 0,
+                 static_cast<unsigned>(stats.connects),
+                 static_cast<unsigned>(stats.disconnects),
+                 static_cast<unsigned>(stats.reconnects),
+                 static_cast<unsigned>(stats.ntp_syncs),
+                 static_cast<unsigned>(stats.metrics_sent));
     }
 
-    static void onMqttDisconnected(const embed::MqttDisconnected& msg, void* /*ctx*/) {
-        ESP_LOGI("Monitor", "MQTT DISCONNECTED, reason=%u", msg.reason);
-    }
+    cogitor::Loop& loop_;
+    const cogitor::app::IotService& iot_;
+    audio::VoiceDetectionService* voice_;
+    cogitor::TimerId timer_id_ = 0;
+    cogitor::SubId net_up_sub_ = 0;
+    cogitor::SubId net_down_sub_ = 0;
 
-    static void onMqttMessage(const embed::MqttMessageReceived& msg, void* /*ctx*/) {
-        ESP_LOGD("Monitor", "MQTT MSG: topic=%s len=%u", msg.topic.c_str(),
-                 static_cast<unsigned>(msg.payload.len));
-        const_cast<embed::payload_ref&>(msg.payload).free();
-    }
-
-    static void onWakeWordDetected(const embed::audio::WakeWordDetected& msg, void* /*ctx*/) {
-        ESP_LOGI("Monitor", "WAKE WORD DETECTED cmd_id=%u", msg.wakeWordId);
-    }
-
-    static void onVoiceActivity(const embed::audio::VoiceActivityEvent& msg, void* /*ctx*/) {
-        ESP_LOGD("Monitor", "VAD state=%u frame=%u", msg.vadState, msg.frameIndex);
-    }
-
-    embed::Slot<embed::WifiConnected>          wifi_connected_slot_{onWifiConnected, this};
-    embed::Slot<embed::WifiDisconnected>       wifi_disconnected_slot_{onWifiDisconnected, this};
-    embed::Slot<embed::MetricsCollected>       metrics_slot_{onMetricsCollected, this};
-    embed::Slot<embed::MqttConnected>          mqtt_connected_slot_{onMqttConnected, this};
-    embed::Slot<embed::MqttDisconnected>       mqtt_disconnected_slot_{onMqttDisconnected, this};
-    embed::Slot<embed::MqttMessageReceived>    mqtt_message_slot_{onMqttMessage, this};
-    embed::Slot<embed::audio::WakeWordDetected>    wake_word_slot_{onWakeWordDetected, this};
-    embed::Slot<embed::audio::VoiceActivityEvent>  voice_activity_slot_{onVoiceActivity, this};
+    static constexpr char TAG[] = "monitor";
 };
+
+} // namespace bar

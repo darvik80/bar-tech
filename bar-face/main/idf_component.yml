@@ -1,4 +1,26 @@
-## Framework components come from EXTRA_COMPONENT_DIRS (see root CMakeLists.txt).
-## Managed deps pull transitively via embed_display / voice_detection / etc.
+## Cogitor IoT SDK is pulled as managed components from the sibling checkout.
+## Local `path:` sources are used in place (never copied into managed_components),
+## which keeps the SDK's relative SRCS working and the build git-friendly.
 dependencies:
   idf: ">=5.5"
+  cogitor-core:
+    version: "1.0.0"
+    path: ../../../../cogitor-iot-sdk/ports/esp32/components/cogitor-core
+  cogitor-esp32:
+    version: "1.0.0"
+    path: ../../../../cogitor-iot-sdk/ports/esp32/components/cogitor-esp32
+  cogitor-mqtt:
+    version: "1.0.0"
+    path: ../../../../cogitor-iot-sdk/ports/esp32/components/cogitor-mqtt
+  cogitor-iot:
+    version: "1.0.0"
+    path: ../../../../cogitor-iot-sdk/ports/esp32/components/cogitor-iot
+  cogitor-app:
+    version: "1.0.0"
+    path: ../../../../cogitor-iot-sdk/ports/esp32/components/cogitor-app
+  cogitor-display:
+    version: "1.0.0"
+    path: ../../../../cogitor-iot-sdk/ports/esp32/components/cogitor-display
+  cogitor-ota:
+    version: "1.0.0"
+    path: ../../../../cogitor-iot-sdk/ports/esp32/components/cogitor-ota

@@ -1,12 +1,17 @@
 #pragma once
 
-#include "embed/embed.hpp"
-#include "embed_core/wifi_service.hpp"
 #include <cstdint>
 #include <span>
+#include <type_traits>
 #include <vector>
 
-namespace embed::audio {
+#include "audio_bus/audio_bus_service.hpp"
+#include "bar_support/channel.hpp"
+#include "bar_support/rtos.hpp"
+#include "cogitor/app/service.hpp"
+#include "cogitor/core/loop.hpp"
+
+namespace bar::audio {
 
 // ── Messages ────────────────────────────────────────────────────────────
 
@@ -15,7 +20,7 @@ struct WakeWordDetected {
     uint32_t wakeWordId;    ///< WakeNet command-id (≥ 1) or 200+ for MultiNet
     int32_t  threshold;     ///< detection threshold that was used
 };
-static_assert(embed::Message<WakeWordDetected>);
+static_assert(std::is_trivially_copyable_v<WakeWordDetected>);
 
 /// Emitted on every VAD state change.
 struct VoiceActivityEvent {
@@ -23,7 +28,7 @@ struct VoiceActivityEvent {
     uint8_t  vadState;
     uint32_t frameIndex;    ///< monotonic fetch-loop counter
 };
-static_assert(embed::Message<VoiceActivityEvent>);
+static_assert(std::is_trivially_copyable_v<VoiceActivityEvent>);
 
 // ── Service ─────────────────────────────────────────────────────────────
 
@@ -42,18 +47,24 @@ using AudioFrameCallback = void(*)(std::span<const int16_t> samples, void* ctx);
 /// Wake word detection uses two engines:
 ///   • WakeNet (via AFE) - pre-built models (Hi Jason, Alexa, …)
 ///   • MultiNet (command-word recognizer) - configurable commands
-class VoiceDetectionService : public embed::Service {
+class VoiceDetectionService final : public cogitor::app::Service {
 public:
-    VoiceDetectionService() = default;
-    const char* serviceName() const override { return "VoiceDetectionService"; }
+    /// The app owns both dependencies; they must outlive this service.
+    VoiceDetectionService(cogitor::Loop& loop, AudioBusService& audioBus) noexcept
+        : onWakeWord(loop), onVoiceActivity(loop), loop_(loop), audioBus_(audioBus) {}
 
-    void start() override;
-    void stop() override;
+    const char* name() const noexcept override { return "VoiceDetectionService"; }
 
-    /// Wake-word detected (WakeNet or custom).
-    Signal<WakeWordDetected>    onWakeWord;
-    /// VAD state changed.
-    Signal<VoiceActivityEvent>  onVoiceActivity;
+    /// Model discovery + AFE creation. false aborts bring-up.
+    bool init() noexcept override;
+    /// Loop event subscriptions + feed/fetch tasks.
+    bool start() noexcept override;
+    void stop() noexcept override;
+
+    /// Wake-word detected (WakeNet or custom). Handlers run on the Loop thread.
+    bar::LoopChannel<WakeWordDetected>   onWakeWord;
+    /// VAD state changed. Handlers run on the Loop thread.
+    bar::LoopChannel<VoiceActivityEvent> onVoiceActivity;
 
     /// Register a callback for every AFE fetch PCM frame (noise-suppressed).
     /// Multiple callbacks supported (up to 4). Pass nullptr to unregister.
@@ -74,19 +85,24 @@ private:
     static void feedTaskEntry(void* arg);
     static void fetchTaskEntry(void* arg);
 
-    // ── Signal/Slot wiring ──
-    Slot<WifiConnected>    wifiConnectedSlot_{onWifiConnected, this};
-    Slot<WifiDisconnected> wifiDisconnectedSlot_{onWifiDisconnected, this};
-    static void onWifiConnected(const WifiConnected& msg, void* ctx);
-    static void onWifiDisconnected(const WifiDisconnected& msg, void* ctx);
+    // ── Loop system-event wiring ──
+    void onNetUp(const cogitor::SystemEventData& ev) noexcept;
+    void onNetDown(const cogitor::SystemEventData& ev) noexcept;
+    cogitor::SubId netUpSub_   = 0;
+    cogitor::SubId netDownSub_ = 0;
+
+    // ── dependencies (not owned) ──
+    cogitor::Loop&   loop_;
+    AudioBusService& audioBus_;
 
     // ── state ──
     /// Opaque AFE types - forward-declared to keep esp-sr out of the header.
     const void* afeHandle_ = nullptr;   ///< esp_afe_sr_iface_t*
     void*       afeData_   = nullptr;   ///< esp_afe_sr_data_t*
+    void*       models_    = nullptr;   ///< srmodel_list_t* (esp-sr model list)
 
-    embed::Task feedTask_;
-    embed::Task fetchTask_;
+    bar::Task feedTask_;
+    bar::Task fetchTask_;
 
     volatile bool running_       = false;
     bool          hasWakeNet_    = false;
@@ -112,4 +128,4 @@ private:
     std::vector<int16_t> mnBuffer_;                ///< PCM accumulation buffer
 };
 
-} // namespace embed::audio
+} // namespace bar::audio

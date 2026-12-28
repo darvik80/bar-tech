@@ -4,8 +4,8 @@ idf_component_register(
     INCLUDE_DIRS
         "include"
     REQUIRES
-        embed
-        embed_core
+        bar_support
+        cogitor-core
         audio_bus
         log
         freertos

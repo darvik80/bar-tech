@@ -1,6 +1,6 @@
 menu "UDP Audio Transport"
 
-    config EMBED_UDP_AUDIO_RECV_TASK_STACK
+    config BAR_FACE_UDP_AUDIO_RECV_TASK_STACK
         int "Receive task stack size (bytes)"
         default 8192
         help

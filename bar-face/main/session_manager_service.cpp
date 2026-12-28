@@ -1,7 +1,5 @@
 #include "session_manager_service.hpp"
 
-#include "embed/heap.hpp"
-#include "embed/registry.hpp"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
@@ -16,6 +14,9 @@
 #include <new>
 #include <span>
 #include <variant>
+
+#include "cogitor/core/function_ref.hpp"
+#include "cogitor/core/json.hpp"
 
 static constexpr char TAG[] = "session";
 
@@ -43,17 +44,40 @@ static constexpr char kFaceThinking[] = "barmen-thinking";
 static constexpr char kFaceSpeaking[] = "barmen-speaking";
 #endif
 
-namespace embed::audio {
+namespace bar::audio {
 
-// Message passed through encode queue: pool buffer pointer + UDP flags
-struct EncodeFrameMsg {
-    uint8_t* buf;
-    uint8_t  flags;
-};
+namespace {
 
-// ── onStateChanged - display updates via display task ──────────────────
+/// Top-level string field of a params object, NUL-terminated in `out`. A missing,
+/// non-string or over-long value leaves `out` empty, like the old getString.
+void readField(const cogitor::JsonReader& reader, std::string_view key, char* out, size_t cap)
+{
+    std::string_view raw;
+    std::string_view value;
+    if (reader.find(key, raw) &&
+        cogitor::JsonReader::as_string(raw, std::span<char>(out, cap), value) &&
+        value.size() < cap) {
+        out[value.size()] = '\0';
+    } else {
+        out[0] = '\0';
+    }
+}
 
-void SessionManagerService::onStateChanged(const embed::TransitionTo<SWaitSession>&) {
+int64_t readInt(const cogitor::JsonReader& reader, std::string_view key)
+{
+    std::string_view raw;
+    int64_t value = 0;
+    if (reader.find(key, raw)) {
+        (void)cogitor::JsonReader::as_i64(raw, value);
+    }
+    return value;
+}
+
+} // namespace
+
+// ── onStateChanged - the panel draw is inline, FaceDisplay is mutex-guarded ──
+
+void SessionManagerService::onStateChanged(const cogitor::TransitionTo<SWaitSession>&) {
     ESP_LOGI(TAG, "state: -> WaitSession (waiting for RPC cogitor.session.control, timeout 5s)");
     waitTicks_ = 0;
     prerollFlushed_ = false;
@@ -61,7 +85,7 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SWaitSessio
     requestDisplayAsset(kFaceListen);
 }
 
-void SessionManagerService::onStateChanged(const embed::TransitionTo<SRecording>&) {
+void SessionManagerService::onStateChanged(const cogitor::TransitionTo<SRecording>&) {
     // followUpRecording_ is set explicitly by the code paths that trigger
     // the Playback->Recording transition (EvtResumeListening handler below).
     // Do NOT detect it here from sessionId_/udpSessionId_ - those are set
@@ -87,10 +111,8 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SRecording>
     micAccumLen_       = 0;
 
     // Re-enable voice processing (was disabled during Playback for speaker isolation)
-    if (voice_) {
-        voice_->EnableVoiceProcessing(true);
-        voice_->EnableWakeWordDetection(false);  // no wake word during active session
-    }
+    voice_.EnableVoiceProcessing(true);
+    voice_.EnableWakeWordDetection(false);  // no wake word during active session
 
     // Drain stale playback queue - late TTS frames from previous response
     // may still arrive via UDP. If not drained, they block goIdle() in the
@@ -112,7 +134,7 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SRecording>
         // Reset flag to ensure clean state.
         playbackRunning_ = false;
         {
-            embed::LockGuard lock(prerollMux_.get());
+            bar::LockGuard lock(prerollMux_);
             clearPreroll();
             prerollFlushed_ = true;
             sosPending_ = false;
@@ -135,7 +157,7 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SRecording>
         }
         // First uplink is the pre-roll (onset + WaitSession gap), not a silent frame.
         {
-            embed::LockGuard lock(prerollMux_.get());
+            bar::LockGuard lock(prerollMux_);
             sosPending_ = true;
             flushPreroll();
             prerollFlushed_ = true;
@@ -148,7 +170,7 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SRecording>
     requestDisplayAsset(kFaceListen);
 }
 
-void SessionManagerService::onStateChanged(const embed::TransitionTo<SPlayback>&) {
+void SessionManagerService::onStateChanged(const cogitor::TransitionTo<SPlayback>&) {
     // EvtUiThinking while already playing must not re-drain playPendQ_ / reset gap.
     if (playbackRunning_) {
         // Listen path arms playback during Recording. Still reset the
@@ -172,14 +194,14 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SPlayback>&
     decodeErrors_        = 0;
     playCount_           = 0;
     playErrors_          = 0;
-    ringBufDrops_        = 0;
-    ringBufWrites_       = 0;
+    playQueueDrops_        = 0;
+    playQueueWrites_       = 0;
 
     ESP_LOGI(TAG, "state: -> Playback (encode stats: queued=%u sent=%u playQ=%p)",
              micFramesQueued_, micFramesSent_, playPendQ_.get());
 
     {
-        embed::LockGuard lock(prerollMux_.get());
+        bar::LockGuard lock(prerollMux_);
         clearPreroll();
         prerollFlushed_ = false;
     }
@@ -189,9 +211,7 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SPlayback>&
     // Feed task keeps reading I2S (hardware stays happy) but no audio callback or VAD events.
     // Wake word detection is also gated by voiceProcessingEnabled_ in fetch task,
     // so no need to enable it separately here.
-    if (voice_) {
-        voice_->EnableVoiceProcessing(false);
-    }
+    voice_.EnableVoiceProcessing(false);
 
     // Drain leftover encode queue - stop sending mic frames immediately.
     // The encode task may have queued frames from before the state transition;
@@ -226,9 +246,9 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SPlayback>&
     requestDisplayAsset(kFaceThinking);
 }
 
-void SessionManagerService::onStateChanged(const embed::TransitionTo<SFollowup>&) {
-    ESP_LOGI(TAG, "state: -> Followup (decode stats: decoded=%u errors=%u played=%u play_errors=%u ring_drops=%u)",
-             decodeCount_, decodeErrors_, playCount_, playErrors_, ringBufDrops_);
+void SessionManagerService::onStateChanged(const cogitor::TransitionTo<SFollowup>&) {
+    ESP_LOGI(TAG, "state: -> Followup (decode stats: decoded=%u errors=%u played=%u play_errors=%u playq_drops=%u)",
+             decodeCount_, decodeErrors_, playCount_, playErrors_, playQueueDrops_);
     followupTicks_ = 0;
     // NOTE: Do NOT set playbackRunning_ = false here!
     // The playback task may still have frames in the queue. Let it finish
@@ -237,69 +257,85 @@ void SessionManagerService::onStateChanged(const embed::TransitionTo<SFollowup>&
     requestDisplayAsset(kFaceListen);
 }
 
-void SessionManagerService::onStateChanged(const embed::TransitionTo<SIdle>&) {
-    ESP_LOGI(TAG, "state: -> Idle (decode=%u errors=%u played=%u play_err=%u ring_writes=%u ring_drops=%u rx_frames=%u)",
-             decodeCount_, decodeErrors_, playCount_, playErrors_, ringBufWrites_, ringBufDrops_, responseFrames_);
+void SessionManagerService::onStateChanged(const cogitor::TransitionTo<SIdle>&) {
+    ESP_LOGI(TAG, "state: -> Idle (decode=%u errors=%u played=%u play_err=%u playq_writes=%u playq_drops=%u rx_frames=%u)",
+             decodeCount_, decodeErrors_, playCount_, playErrors_, playQueueWrites_, playQueueDrops_, responseFrames_);
     playbackRunning_ = false;  // ensure playback task goes idle
     followUpRecording_ = false;
     sessionRequestPending_ = false;
     prerollFlushed_ = false;
     idleEnterTick_ = tickCount_;
     // Re-enable voice processing; wake-word engine optional (VAD starts sessions).
-    if (voice_) {
-        voice_->EnableVoiceProcessing(true);
-        voice_->EnableWakeWordDetection(false);
-    }
+    voice_.EnableVoiceProcessing(true);
+    voice_.EnableWakeWordDetection(false);
     requestDisplayAsset(kFaceIdle);
 }
 
-void SessionManagerService::onStateChanged(const embed::Nothing&) {
+void SessionManagerService::onStateChanged(const cogitor::Nothing&) {
     // No transition - nothing to do
 }
 
-// ── start / stop ───────────────────────────────────────────────────────
+// ── init / start / stop ────────────────────────────────────────────────
 
-void SessionManagerService::start() {
-    auto& reg = embed::ServiceRegistry::instance();
-    iot_      = reg.getService<cogitor::iot::IotService>();
-    voice_    = reg.getService<VoiceDetectionService>();
-    display_  = reg.getService<display::DisplayService>();
-    audioBus_ = reg.getService<AudioBusService>();
+// Pools and queues first: a board that is short on memory still boots, it just
+// has no voice. init() returning true with voiceUp_ false is the degraded path.
+bool SessionManagerService::init() noexcept {
+    // Playback queue + buffer pool (replaces ring buffer - FreeRTOS queues
+    // are reliable across cores, unlike ring buffers in PSRAM).
+    playPool_ = bar::Bytes::calloc(kPlayPoolSize * kPlayBufSize);
+    playFreeQ_ = bar::Queue<uint8_t*>::create(kPlayPoolSize);
+    playPendQ_ = bar::Queue<uint8_t*>::create(kPlayPoolSize);
+    micAccum_ = bar::Bytes::calloc(kUdpFrameBytes);
+    prerollStore_ = bar::Bytes::calloc(kPrerollSamples * sizeof(int16_t));
+    prerollBuf_ = reinterpret_cast<int16_t*>(prerollStore_.data);
+    encodePool_ = bar::Bytes::calloc(kEncodePoolSize * kUdpFrameBytes);
+    encodeFreeQ_ = bar::Queue<uint8_t*>::create(kEncodePoolSize);
+    encodePendQ_ = bar::Queue<EncodeFrameMsg>::create(kEncodePoolSize);
 
-    if (!iot_) {
-        ESP_LOGE(TAG, "IotService not found - session manager disabled");
-        // No sessions, but the display must still show the idle face.
-        // start() runs in the main task - an ordinary FreeRTOS task, so a
-        // direct (synchronous) draw is safe here; the sess_display task
-        // below is never created in this path.
-        if (display_) {
-            display_->showAsset(kFaceIdle);
-        }
-        return;
-    }
-    if (!voice_) {
-        ESP_LOGE(TAG, "VoiceDetectionService not found - session manager disabled");
-        if (display_) {
-            display_->showAsset(kFaceIdle);
-        }
-        return;
+    if (!playPool_ || !playFreeQ_ || !playPendQ_ || !micAccum_ || !prerollBuf_ ||
+        !static_cast<bool>(prerollMux_) || !encodePool_ || !encodeFreeQ_ ||
+        !encodePendQ_) {
+        ESP_LOGE(TAG, "session buffers unavailable (play pool=%p enc pool=%p) - voice disabled",
+                 playPool_.data, encodePool_.data);
+        return true;
     }
 
-    // Connect signals - VAD starts sessions; WakeNet left off (phrase not needed).
-    wakeWordSlot_.connect(voice_->onWakeWord);
-    voiceActivitySlot_.connect(voice_->onVoiceActivity);
-    attrUpdateSlot_.connect(iot_->onAttributeUpdate);
-    voice_->EnableWakeWordDetection(false);
+    // Pre-populate the free queues with all pool slots.
+    for (size_t i = 0; i < kPlayPoolSize; ++i) {
+        uint8_t* slot = playPool_.data + i * kPlayBufSize;
+        xQueueSend(playFreeQ_.get(), &slot, 0);
+    }
+    for (size_t i = 0; i < kEncodePoolSize; ++i) {
+        uint8_t* slot = encodePool_.data + i * kUdpFrameBytes;
+        xQueueSend(encodeFreeQ_.get(), &slot, 0);
+    }
+    ESP_LOGI(TAG, "playback queue: %zu buffers × %zu bytes OK", kPlayPoolSize, kPlayBufSize);
+    ESP_LOGI(TAG, "pre-roll ring: %u ms, %zu samples, PSRAM",
+             (unsigned)CONFIG_BAR_FACE_PREROLL_MS, kPrerollSamples);
+    voiceUp_ = true;
+    return true;
+}
 
-    // Register RPC handler for session control
-    iot_->rpc().add("cogitor.session.control",
-                    &SessionManagerService::onSessionControlRpc, this,
-                    "Voice session start/stop");
+bool SessionManagerService::start() noexcept {
+    if (!voiceUp_) {
+        face_.showAsset(kFaceIdle);
+        return true;
+    }
+
+    // Connect the Loop channels - VAD starts sessions; WakeNet left off (phrase not needed).
+    voice_.onWakeWord.listen(&SessionManagerService::onWakeWord, this);
+    voice_.onVoiceActivity.listen(&SessionManagerService::onVoiceActivity, this);
+    session_.on_attribute_update =
+        cogitor::bind<&SessionManagerService::onAttributeUpdate>(this);
+    voice_.EnableWakeWordDetection(false);
+
+    // Device methods the platform can call. Registered before IotService connects,
+    // so the catalog never shows a session manager that is not listening yet.
+    (void)session_.register_rpc("cogitor.session.control",
+                                cogitor::bind<&SessionManagerService::onSessionControl>(this));
     ESP_LOGI(TAG, "listening for RPC cogitor.session.control (start/stop)");
-
-    iot_->rpc().add("bar.pour",
-                    &SessionManagerService::onPourRpc, this,
-                    "Pour stub (phase 1 - no hardware)");
+    (void)session_.register_rpc("bar.pour",
+                                cogitor::bind<&SessionManagerService::onPour>(this));
     ESP_LOGI(TAG, "listening for RPC bar.pour (stub)");
 
     // Register UDP response callback
@@ -307,8 +343,9 @@ void SessionManagerService::start() {
 
     // Create UDP socket + receive task at boot (task runs permanently)
     if (!udp_.init()) {
-        ESP_LOGE(TAG, "UDP transport init failed");
-        return;
+        ESP_LOGE(TAG, "UDP transport init failed - voice disabled");
+        voiceUp_ = false;
+        return true;
     }
     ESP_LOGI(TAG, "heap after UDP init: %u bytes free",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
@@ -316,79 +353,27 @@ void SessionManagerService::start() {
     // Initialize OPUS codec (16 kHz mono, VOIP profile)
     if (!opus_.init()) {
         ESP_LOGE(TAG, "OPUS codec init failed - audio streaming disabled");
-        return;
+        voiceUp_ = false;
+        return true;
     }
     ESP_LOGI(TAG, "heap after OPUS init: %u bytes free",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 
-    // Playback queue + buffer pool (replaces ring buffer - FreeRTOS queues
-    // are reliable across cores, unlike ring buffers in PSRAM).
-    playPool_ = embed::bytes::calloc(kPlayPoolSize * kPlayBufSize);
-    playFreeQ_ = embed::Queue::create(kPlayPoolSize, sizeof(uint8_t*));
-    playPendQ_ = embed::Queue::create(kPlayPoolSize, sizeof(uint8_t*));
-    if (!playPool_ || !playFreeQ_ || !playPendQ_) {
-        ESP_LOGE(TAG, "playback queue alloc failed (pool=%p freeQ=%p pendQ=%p)",
-                 playPool_.data, playFreeQ_.get(), playPendQ_.get());
-        return;
-    }
-    for (size_t i = 0; i < kPlayPoolSize; ++i) {
-        uint8_t* slot = playPool_.data + i * kPlayBufSize;
-        xQueueSend(playFreeQ_.get(), &slot, 0);
-    }
-    ESP_LOGI(TAG, "playback queue: %zu buffers × %zu bytes OK", kPlayPoolSize, kPlayBufSize);
-    micAccum_ = embed::bytes::calloc(kUdpFrameBytes);
-    if (!micAccum_) {
-        ESP_LOGE(TAG, "mic buffer alloc failed");
-        return;
-    }
-    prerollStore_ = embed::bytes::calloc(kPrerollSamples * sizeof(int16_t));
-    prerollBuf_ = reinterpret_cast<int16_t*>(prerollStore_.data);
-    if (!prerollMux_.create() || !prerollBuf_) {
-        ESP_LOGE(TAG, "pre-roll alloc failed (buf=%p mux=%p)", prerollBuf_, prerollMux_.get());
-        return;
-    }
-    ESP_LOGI(TAG, "pre-roll ring: %u ms, %zu samples, PSRAM",
-             (unsigned)CONFIG_BAR_FACE_PREROLL_MS, kPrerollSamples);
-
-    // OPUS encode task: pool of frame buffers + two queues (pool in PSRAM)
-    encodePool_ = embed::bytes::calloc(kEncodePoolSize * kUdpFrameBytes);
-    if (!encodePool_) {
-        ESP_LOGE(TAG, "encode pool alloc failed");
-        return;
-    }
-    encodeFreeQ_ = embed::Queue::create(kEncodePoolSize, sizeof(uint8_t*));
-    encodePendQ_ = embed::Queue::create(kEncodePoolSize, sizeof(EncodeFrameMsg));
-    if (!encodeFreeQ_ || !encodePendQ_) {
-        ESP_LOGE(TAG, "encode queue alloc failed");
-        return;
-    }
-    // Pre-populate free queue with all pool slots
-    for (size_t i = 0; i < kEncodePoolSize; ++i) {
-        uint8_t* slot = encodePool_.data + i * kUdpFrameBytes;
-        xQueueSend(encodeFreeQ_.get(), &slot, 0);
-    }
-    ESP_LOGI(TAG, "heap after encode pool: %u bytes free",
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
-
     // Register mic audio callback AFTER buffers are ready
-    voice_->setAudioFrameCallback(onMicAudioFrame, this);
+    voice_.setAudioFrameCallback(onMicAudioFrame, this);
 
-    // Create tick timer (20ms period = 50 Hz)
-    const esp_timer_create_args_t timerArgs = {
-        .callback = &SessionManagerService::tickTimerEntry,
-        .arg      = this,
-        .name     = "session_tick",
-    };
-    tickTimer_.create(timerArgs);
-    tickTimer_.startPeriodic(20 * 1000); // 20ms
+    // Tick (20ms period = 50 Hz) on the Loop, so the state machine and the
+    // wake/VAD handlers all run on one thread.
+    tickTimerId_ = loop_.add_timer(detail::kSessionTickMs, true,
+                                   cogitor::bind<&SessionManagerService::tick>(this));
+    if (tickTimerId_ == 0) {
+        ESP_LOGE(TAG, "no Loop timer slot for the session tick - voice disabled");
+        voice_.setAudioFrameCallback(nullptr, this);
+        voiceUp_ = false;
+        return true;
+    }
 
     ESP_LOGI(TAG, "heap after playback queue: %u bytes free",
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
-
-    // Display task - SPI transfers require task context (not timer callback)
-    displayTaskRunning_ = true;
-    displayTask_ = embed::Task::create(displayTaskEntry, "sess_display", 4096, this, 3);
-    ESP_LOGI(TAG, "heap after display task: %u bytes free",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 
     // Create separate encode and playback tasks at boot.
@@ -402,17 +387,20 @@ void SessionManagerService::start() {
     requestDisplayAsset(kFaceIdle);
 
     ESP_LOGI(TAG, "started - Idle");
+    return true;
 }
 
-void SessionManagerService::stop() {
-    tickTimer_.reset();
-
-    displayTaskRunning_ = false;
-    if (displayTask_) {
-        xTaskNotifyGive(displayTask_.get());
-        vTaskDelay(pdMS_TO_TICKS(100));
-        displayTask_.reset();
+void SessionManagerService::stop() noexcept {
+    if (tickTimerId_ != 0) {
+        loop_.cancel_timer(tickTimerId_);
+        tickTimerId_ = 0;
     }
+    voice_.onWakeWord.ignore(&SessionManagerService::onWakeWord);
+    voice_.onVoiceActivity.ignore(&SessionManagerService::onVoiceActivity);
+    session_.on_attribute_update = {};
+    // Detach the fetch task before anything it touches goes away, otherwise an
+    // in-flight frame locks a deleted mutex and writes into a freed pre-roll ring.
+    voice_.setAudioFrameCallback(nullptr, this);  // clears only this service's slot
 
     // Stop playback task FIRST (before draining - task might still be reading)
     playbackRunning_ = false;
@@ -451,23 +439,20 @@ void SessionManagerService::stop() {
     prerollBuf_ = nullptr;
     prerollMux_.reset();
 
-    if (voice_) {
-        voice_->setAudioFrameCallback(nullptr, this);  // clear only this service's callback
-    }
-
     ESP_LOGI(TAG, "stopped");
 }
 
 // ── Signal handlers ────────────────────────────────────────────────────
 
-void SessionManagerService::onWakeWord(const WakeWordDetected& msg, void* ctx) {
+void SessionManagerService::onWakeWord(const WakeWordDetected& msg, void* ctx) noexcept {
     auto* self = static_cast<SessionManagerService*>(ctx);
-    if (self) self->handleWakeWord(msg);
+    if (!self || !self->voiceUp_) return;
+    self->handleWakeWord(msg);
 }
 
-void SessionManagerService::onVoiceActivity(const VoiceActivityEvent& msg, void* ctx) {
+void SessionManagerService::onVoiceActivity(const VoiceActivityEvent& msg, void* ctx) noexcept {
     auto* self = static_cast<SessionManagerService*>(ctx);
-    if (!self) return;
+    if (!self || !self->voiceUp_) return;
     const bool speaking = (msg.vadState == 1);
     self->isSpeaking_ = speaking;
     // Phase1: no wake word - VAD speech while Idle opens the session.
@@ -476,97 +461,94 @@ void SessionManagerService::onVoiceActivity(const VoiceActivityEvent& msg, void*
     }
 }
 
-void SessionManagerService::onAttributeUpdate(
-    const cogitor::iot::AttributeUpdate& msg, void* ctx)
+void SessionManagerService::onAttributeUpdate(std::string_view json) noexcept
 {
-    auto* self = static_cast<SessionManagerService*>(ctx);
-    if (self) {
-        const auto view = msg.payload.view();
-        self->handleAttrUpdate(view);
-        // AttributeUpdate payload is owned by signal consumer.
-        const_cast<embed::payload_ref&>(msg.payload).free();
-    }
+    if (!voiceUp_) return;
+    handleAttrUpdate(json);
 }
 
-// ── RPC handler ────────────────────────────────────────────────────────
+// ── RPC handlers ───────────────────────────────────────────────────────
 
-void SessionManagerService::onSessionControlRpc(
-    cogitor::iot::IotService& iot,
-    std::string_view requestId,
-    const cogitor::iot::RpcParams& params,
-    void* ctx)
+// Session sends the platform reply from this return code plus whatever the handler
+// writes into resp, so there is no request id to answer by hand.
+int SessionManagerService::onSessionControl(std::string_view params_json,
+                                            cogitor::JsonWriter&) noexcept
 {
-    auto* self = static_cast<SessionManagerService*>(ctx);
-    if (!self) return;
+    const cogitor::JsonReader reader{params_json};
+    char action[24];
+    readField(reader, "action", action, sizeof(action));
+    ESP_LOGI(TAG, "RPC cogitor.session.control: action=%s", action);
 
-    std::string action;
-    params.get("action", action);
-    ESP_LOGI(TAG, "RPC cogitor.session.control: action=%s", action.c_str());
-
-    if (action == "start") {
-        self->handleSessionStart(params);
-        iot.respondRpc(requestId, 0, "ok");
-    } else if (action == "stop") {
-        self->handleSessionStop(params);
-        iot.respondRpc(requestId, 0, "ok");
-    } else {
-        ESP_LOGW(TAG, "unknown action: %s", action.c_str());
-        iot.respondRpc(requestId, -1, "unknown action");
+    // A degraded start leaves the pools, UDP socket and codec unavailable while the
+    // Loop subscriptions stay live, so refuse instead of half-opening a session.
+    if (!voiceUp_) {
+        ESP_LOGW(TAG, "session control refused - voice is down");
+        return 503;
     }
+
+    if (strcmp(action, "start") == 0) {
+        handleSessionStart(params_json);
+        return 0;
+    }
+    if (strcmp(action, "stop") == 0) {
+        handleSessionStop(params_json);
+        return 0;
+    }
+    ESP_LOGW(TAG, "unknown action: %s", action);
+    return 400;
 }
 
-void SessionManagerService::onPourRpc(
-    cogitor::iot::IotService& iot,
-    std::string_view requestId,
-    const cogitor::iot::RpcParams& params,
-    void* ctx)
+int SessionManagerService::onPour(std::string_view params_json,
+                                  cogitor::JsonWriter& resp) noexcept
 {
-    auto* self = static_cast<SessionManagerService*>(ctx);
-    if (!self) return;
-
-    const int tapId = params.getInt("tap_id");
-    int ml = params.getInt("ml");
+    const cogitor::JsonReader reader{params_json};
+    const int64_t tapId = readInt(reader, "tap_id");
+    int64_t ml = readInt(reader, "ml");
     if (ml <= 0) {
-        ml = params.getInt("duration_ms");
+        ml = readInt(reader, "duration_ms");
     }
 
     if (tapId <= 0) {
-        ESP_LOGW(TAG, "RPC bar.pour: invalid tap_id=%d", tapId);
-        iot.respondRpc(requestId, -1, "invalid params");
-        return;
+        ESP_LOGW(TAG, "RPC bar.pour: invalid tap_id=%lld", static_cast<long long>(tapId));
+        return 400;
     }
 
-    ESP_LOGI(TAG, "RPC bar.pour STUB: tap_id=%d ml=%d (no GPIO)", tapId, ml);
+    ESP_LOGI(TAG, "RPC bar.pour STUB: tap_id=%lld ml=%lld (no GPIO)",
+             static_cast<long long>(tapId), static_cast<long long>(ml));
 
-    char result[160];
-    snprintf(result, sizeof(result),
-             "{\"ok\":true,\"status\":\"stub\",\"tap_id\":%d,\"ml\":%d}",
-             tapId, ml);
-    iot.respondRpc(requestId, 0, result);
+    (void)resp.begin_object();
+    (void)resp.key("ok");
+    (void)resp.boolean(true);
+    (void)resp.key("status");
+    (void)resp.string("stub");
+    (void)resp.key("tap_id");
+    (void)resp.i64(tapId);
+    (void)resp.key("ml");
+    (void)resp.i64(ml);
+    const bool written = resp.end_object();
 
     char event[192];
     snprintf(event, sizeof(event),
-             "{\"type\":\"pour_stub\",\"tap_id\":%d,\"ml\":%d,\"ts\":%lld}",
-             tapId, ml,
+             "{\"type\":\"pour_stub\",\"tap_id\":%lld,\"ml\":%lld,\"ts\":%lld}",
+             static_cast<long long>(tapId), static_cast<long long>(ml),
              static_cast<long long>(esp_timer_get_time() / 1000));
-    if (self->iot_) {
-        self->iot_->publishEvents(event);
-    }
+    (void)session_.event(event);
+    return written ? 0 : 500;
 }
 
 // ── Event handlers ─────────────────────────────────────────────────────
 
-void SessionManagerService::handleWakeWord(const WakeWordDetected& msg) {
+void SessionManagerService::handleWakeWord(const WakeWordDetected& msg) noexcept {
     // WakeNet/MultiNet kept as optional backup; primary trigger is VAD.
     ESP_LOGI(TAG, "=== WAKE WORD detected (cmd_id=%u) ===", msg.wakeWordId);
     requestSessionFromIdle("wake_word");
 }
 
-void SessionManagerService::maybeStartFromVad() {
+void SessionManagerService::maybeStartFromVad() noexcept {
     requestSessionFromIdle("vad");
 }
 
-void SessionManagerService::requestSessionFromIdle(const char* reason) {
+void SessionManagerService::requestSessionFromIdle(const char* reason) noexcept {
     if (!std::holds_alternative<SIdle*>(getCurrentState())) {
         return;
     }
@@ -583,51 +565,49 @@ void SessionManagerService::requestSessionFromIdle(const char* reason) {
              reason ? reason : "?");
 
     // Same MQTT event bar-core already handles as session start.
-    if (iot_) {
+    {
         char json[256];
         snprintf(json, sizeof(json),
                  "{\"type\":\"wake_word\",\"ts\":%lld,\"reason\":\"%s\"}",
                  static_cast<long long>(esp_timer_get_time() / 1000),
                  reason ? reason : "speech");
-        const int msgId = iot_->publishEvents(json);
-        if (msgId < 0) {
+        const auto sent = session_.event(json);
+        if (sent != cogitor::Status::Ok) {
             ESP_LOGE(TAG, "wake_word event NOT published (MQTT down?) - session will not start");
             sessionRequestPending_ = false;
             return;
         }
-        ESP_LOGI(TAG, "wake_word event published (msgId=%d reason=%s)", msgId,
-                 reason ? reason : "?");
-    } else {
-        ESP_LOGE(TAG, "no IotService - session impossible");
-        sessionRequestPending_ = false;
-        return;
+        ESP_LOGI(TAG, "wake_word event published (reason=%s)", reason ? reason : "?");
     }
 
     this->handle(EvtWakeWord{});
 }
 
-void SessionManagerService::handleSessionStart(
-    const cogitor::iot::RpcParams& params)
+void SessionManagerService::handleSessionStart(std::string_view params_json) noexcept
 {
-    // Extract session params
-    std::string serverIp = params.getString("server_ip");
-    int udpPort          = params.getInt("udp_port");
-    udpSessionId_        = static_cast<uint32_t>(params.getInt("udp_session_id"));
-    std::string sessId   = params.getString(kKeySessionId);
-    std::string purpose  = params.getString("purpose");  // "" | "listen" | "play"
+    const cogitor::JsonReader reader{params_json};
+    char serverIp[64];
+    char sessId[64];
+    char purpose[24];
+    readField(reader, "server_ip", serverIp, sizeof(serverIp));
+    readField(reader, kKeySessionId, sessId, sizeof(sessId));
+    readField(reader, "purpose", purpose, sizeof(purpose));  // "" | "listen" | "play"
+    const int udpPort   = static_cast<int>(readInt(reader, "udp_port"));
+    udpSessionId_       = static_cast<uint32_t>(readInt(reader, "udp_session_id"));
 
-    strncpy(sessionId_, sessId.c_str(), sizeof(sessionId_) - 1);
+    strncpy(sessionId_, sessId, sizeof(sessionId_) - 1);
     sessionId_[sizeof(sessionId_) - 1] = '\0';
 
     const bool downlinkOnly =
-        (purpose == "play" || purpose == "downlink" || purpose == "voice_message");
+        (strcmp(purpose, "play") == 0 || strcmp(purpose, "downlink") == 0 ||
+         strcmp(purpose, "voice_message") == 0);
 
     ESP_LOGI(TAG, "SESSION START: %s:%d session=%s udp_sess=%u purpose=%s",
-             serverIp.c_str(), udpPort, sessionId_, udpSessionId_,
-             purpose.empty() ? "listen" : purpose.c_str());
+             serverIp, udpPort, sessionId_, udpSessionId_,
+             purpose[0] ? purpose : "listen");
 
     // Open UDP transport
-    uint16_t localPort = udp_.open(serverIp.c_str(),
+    uint16_t localPort = udp_.open(serverIp,
                                    static_cast<uint16_t>(udpPort),
                                    udpSessionId_);
     if (localPort == 0) {
@@ -659,22 +639,22 @@ void SessionManagerService::handleSessionStart(
     }
 }
 
-void SessionManagerService::handleSessionStop(
-    const cogitor::iot::RpcParams& params)
+void SessionManagerService::handleSessionStop(std::string_view params_json) noexcept
 {
-    std::string stopSessId = params.getString(kKeySessionId);
-    ESP_LOGI(TAG, "SESSION STOP for session_id=%s", stopSessId.c_str());
+    char stopSessId[64];
+    readField(cogitor::JsonReader{params_json}, kKeySessionId, stopSessId, sizeof(stopSessId));
+    ESP_LOGI(TAG, "SESSION STOP for session_id=%s", stopSessId);
 
-    if (sessionId_[0] != '\0' && stopSessId != sessionId_) {
+    if (sessionId_[0] != '\0' && strcmp(stopSessId, sessionId_) != 0) {
         ESP_LOGW(TAG, "wrong session: expected=%s got=%s",
-                 sessionId_, stopSessId.c_str());
+                 sessionId_, stopSessId);
         return;
     }
 
     goIdle();
 }
 
-void SessionManagerService::handleAttrUpdate(std::string_view json) {
+void SessionManagerService::handleAttrUpdate(std::string_view json) noexcept {
     if (json.empty()) return;
 
     cJSON* root = cJSON_ParseWithLength(json.data(), json.size());
@@ -742,7 +722,7 @@ void SessionManagerService::handleAttrUpdate(std::string_view json) {
     cJSON_Delete(root);
 }
 
-void SessionManagerService::goIdle(bool force) {
+void SessionManagerService::goIdle(bool force) noexcept {
     // Drain encode queue - return all pending buffers to free pool
     if (encodePendQ_) {
         EncodeFrameMsg msg;
@@ -790,13 +770,16 @@ void SessionManagerService::goIdle(bool force) {
 
     // Notify server that we closed the session (so server can clean up).
     // Published BEFORE clearing sessionId_ so the ID is still available.
-    if (sessionId_[0] != '\0' && iot_) {
+    // The platform's event ingest reads only ts/id/type/severity/code/message/data
+    // and republishes exactly those on the rules bus, so a root-level session_id
+    // is dropped before the bridge ever sees it — it has to travel in "data".
+    if (sessionId_[0] != 0) {
         char json[256];
         snprintf(json, sizeof(json),
-                 "{\"type\":\"session_closed\",\"session_id\":\"%s\",\"ts\":%lld}",
+                 "{\"type\":\"session_closed\",\"data\":{\"session_id\":\"%s\"},\"ts\":%lld}",
                  sessionId_,
                  static_cast<long long>(esp_timer_get_time() / 1000));
-        iot_->publishEvents(json);
+        session_.event(json);
         ESP_LOGI(TAG, "published session_closed event for %s", sessionId_);
     }
 
@@ -806,35 +789,16 @@ void SessionManagerService::goIdle(bool force) {
     this->handle(EvtSessionStop{});
 }
 
-// ── Display task ───────────────────────────────────────────────────────
+// ── Display ────────────────────────────────────────────────────────────
 
-void SessionManagerService::requestDisplayAsset(const char* asset) {
-    if (!display_ || !asset) return;
-    pendingAsset_ = asset;
-    if (displayTask_) {
-        xTaskNotifyGive(displayTask_.get());
+// FaceDisplay is mutex-guarded and the panel transfer is short, so the face
+// changes go straight out on the Loop thread instead of through a task.
+void SessionManagerService::requestDisplayAsset(const char* asset) noexcept {
+    if (asset == nullptr) {
+        return;
     }
-}
-
-void SessionManagerService::displayTaskEntry(void* arg) {
-    auto* self = static_cast<SessionManagerService*>(arg);
-    self->displayTaskLoop();
-    // stop() owns deletion via displayTask_.reset().
-    for (;;) {
-        vTaskDelay(portMAX_DELAY);
-    }
-}
-
-void SessionManagerService::displayTaskLoop() {
-    while (displayTaskRunning_) {
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
-        if (!displayTaskRunning_) break;
-
-        const char* asset = const_cast<const char*>(pendingAsset_);
-        pendingAsset_ = nullptr;
-        if (asset && display_) {
-            display_->showAsset(asset);
-        }
+    if (!face_.showAsset(asset)) {
+        ESP_LOGW(TAG, "face asset missing: %s", asset);
     }
 }
 
@@ -852,7 +816,7 @@ void SessionManagerService::onMicAudioFrame(std::span<const int16_t> samples, vo
     if (!self->prerollMux_) return;
     bool live = false;
     {
-        embed::LockGuard lock(self->prerollMux_.get());
+        bar::LockGuard lock(self->prerollMux_);
         const bool recording = std::holds_alternative<SRecording*>(self->getCurrentState());
         // Until the Recording entry flush finishes, live frames stay in the ring
         // so the onset is sent before anything captured after the RPC.
@@ -1095,7 +1059,7 @@ void SessionManagerService::onResponseFrame(std::span<const uint8_t> payload,
             constexpr size_t kMaxOpus = kPlayBufSize - sizeof(uint16_t);
             if (len > kMaxOpus) {
                 ESP_LOGW(TAG, "opus frame %zu > slot %zu - clamp/drop", len, kMaxOpus);
-                self->ringBufDrops_++;
+                self->playQueueDrops_++;
             } else {
                 uint8_t* buf = nullptr;
                 if (xQueueReceive(self->playFreeQ_.get(), &buf, 0) == pdTRUE && buf) {
@@ -1104,18 +1068,18 @@ void SessionManagerService::onResponseFrame(std::span<const uint8_t> payload,
                     memcpy(buf + sizeof(opusLen), payloadPtr, len);
                     if (xQueueSend(self->playPendQ_.get(), &buf, 0) != pdTRUE) {
                         xQueueSend(self->playFreeQ_.get(), &buf, 0);  // return to pool
-                        self->ringBufDrops_++;
-                        if (self->ringBufDrops_ <= 5 || self->ringBufDrops_ % 50 == 0) {
-                            ESP_LOGW(TAG, "playback queue full, dropping frame (drop #%u)", self->ringBufDrops_);
+                        self->playQueueDrops_++;
+                        if (self->playQueueDrops_ <= 5 || self->playQueueDrops_ % 50 == 0) {
+                            ESP_LOGW(TAG, "playback queue full, dropping frame (drop #%u)", self->playQueueDrops_);
                         }
                     } else {
-                        self->ringBufWrites_++;
+                        self->playQueueWrites_++;
                         self->lastAudioTick_ = self->tickCount_;
                     }
                 } else {
-                    self->ringBufDrops_++;
-                    if (self->ringBufDrops_ <= 5 || self->ringBufDrops_ % 50 == 0) {
-                        ESP_LOGW(TAG, "no free playback buffers (drop #%u)", self->ringBufDrops_);
+                    self->playQueueDrops_++;
+                    if (self->playQueueDrops_ <= 5 || self->playQueueDrops_ % 50 == 0) {
+                        ESP_LOGW(TAG, "no free playback buffers (drop #%u)", self->playQueueDrops_);
                     }
                 }
             }
@@ -1124,21 +1088,17 @@ void SessionManagerService::onResponseFrame(std::span<const uint8_t> payload,
 
     // Check END_OF_RESPONSE
     if (flags & kFlagEndOfResponse) {
-        ESP_LOGI(TAG, "=== END_OF_RESPONSE: %u frames, ring_writes=%u ring_drops=%u ===",
-                 self->responseFrames_, self->ringBufWrites_, self->ringBufDrops_);
+        ESP_LOGI(TAG, "=== END_OF_RESPONSE: %u frames, playq_writes=%u playq_drops=%u ===",
+                 self->responseFrames_, self->playQueueWrites_, self->playQueueDrops_);
         self->endOfResponseReceived_ = true;  // playbackLoop will transition after draining
     }
 }
 
 // ── Tick / timeouts ────────────────────────────────────────────────────
 
-void SessionManagerService::tickTimerEntry(void* arg) {
-    auto* self = static_cast<SessionManagerService*>(arg);
-    self->tickCount_++;
-    self->tick();
-}
+void SessionManagerService::tick() noexcept {
+    tickCount_++;
 
-void SessionManagerService::tick() {
     // WaitSession timeout
     if (std::holds_alternative<SWaitSession*>(getCurrentState())) {
         waitTicks_++;
@@ -1276,7 +1236,7 @@ void SessionManagerService::tick() {
 
 void SessionManagerService::startEncodeTask() {
     if (encodeTask_) return;
-    encodeTask_ = embed::Task::createPinned(
+    encodeTask_ = bar::Task::create(
         encodeTaskEntry, "sess_encode", kEncodeTaskStack, this, 5, 0);
     if (!encodeTask_) {
         ESP_LOGE(TAG, "encode task create FAILED (stack=%zu)", kEncodeTaskStack);
@@ -1333,7 +1293,7 @@ void SessionManagerService::encodeLoop() {
 void SessionManagerService::startPlaybackTask() {
     if (playbackTask_) return;
     playbackRunning_ = false;  // idle until session starts
-    playbackTask_ = embed::Task::createPinned(
+    playbackTask_ = bar::Task::create(
         playbackTaskEntry, "sess_playback", kPlaybackTaskStack, this, 6, 0);
     if (!playbackTask_) {
         ESP_LOGE(TAG, "playback task create FAILED (stack=%zu)", kPlaybackTaskStack);
@@ -1392,8 +1352,8 @@ void SessionManagerService::playbackLoop() {
                                      (unsigned)((t1 - t0) * portTICK_PERIOD_MS),
                                      (unsigned)uxTaskGetStackHighWaterMark(nullptr));
                         }
-                        if (audioBus_ && audioBus_->isReady()) {
-                            bool ok = audioBus_->play(pcm.data(), static_cast<size_t>(decSamples));
+                        if (audioBus_.isReady()) {
+                            bool ok = audioBus_.play(pcm.data(), static_cast<size_t>(decSamples));
                             uint32_t t2 = xTaskGetTickCount();
                             playCount_++;
                             if (playCount_ <= 5 || playCount_ % 10 == 0) {
@@ -1428,7 +1388,9 @@ void SessionManagerService::playbackLoop() {
                     pendingStop_ = false;
                     playbackRunning_ = false;
                     // This stage: Idle after downlink (Followup only when full dialog).
-                    goIdle(true);
+                    // Session closure publishes an MQTT event, which must run on the
+                    // Loop: the MQTT client has a single-threaded protocol state.
+                    (void)loop_.post(cogitor::bind<&SessionManagerService::goIdleAfterPlayback>(this));
                 }
             }
         } else {
@@ -1439,4 +1401,4 @@ void SessionManagerService::playbackLoop() {
     }
 }
 
-} // namespace embed::audio
+} // namespace bar::audio
