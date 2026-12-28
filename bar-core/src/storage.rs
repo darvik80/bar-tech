@@ -117,7 +117,12 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO message(device_id, role, content, created_at) VALUES(?1,?2,?3,?4)",
-            params![msg.device_id, msg.role, msg.content, Utc::now().to_rfc3339()],
+            params![
+                msg.device_id,
+                msg.role,
+                msg.content,
+                Utc::now().to_rfc3339()
+            ],
         )?;
         Ok(())
     }

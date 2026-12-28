@@ -58,7 +58,12 @@ impl RagIndex {
         }
         let mut scored: Vec<(f32, String)> = chunks
             .into_iter()
-            .map(|c| (cosine(&q, &c.embedding), format!("[{}] {}", c.source, c.content)))
+            .map(|c| {
+                (
+                    cosine(&q, &c.embedding),
+                    format!("[{}] {}", c.source, c.content),
+                )
+            })
             .collect();
         scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         let top: Vec<_> = scored

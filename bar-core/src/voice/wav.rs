@@ -25,10 +25,7 @@ pub fn pcm16_to_wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
 /// Downsample / convert float WAV-ish PCM from Piper (often 22050) to 16k i16 LE.
 pub fn resample_i16_to_16k(pcm: &[i16], src_rate: u32) -> Vec<u8> {
     if src_rate == 16000 {
-        return pcm
-            .iter()
-            .flat_map(|s| s.to_le_bytes())
-            .collect();
+        return pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
     }
     sinc_resample(pcm, src_rate as f64 / 16000.0)
         .iter()
@@ -120,16 +117,18 @@ mod tests {
     }
 
     fn rms(pcm: &[i16]) -> f64 {
-        (pcm.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>() / pcm.len() as f64).sqrt()
+        (pcm.iter()
+            .map(|&s| f64::from(s) * f64::from(s))
+            .sum::<f64>()
+            / pcm.len() as f64)
+            .sqrt()
     }
 
     /// Falling zero crossings = completed cycles. Counting sign *changes* would
     /// double-count whenever a sample lands exactly on zero, which happens for a
     /// 1 kHz tone at 16 kHz (every 8th sample).
     fn cycles(pcm: &[i16]) -> usize {
-        pcm.windows(2)
-            .filter(|w| w[0] >= 0 && w[1] < 0)
-            .count()
+        pcm.windows(2).filter(|w| w[0] >= 0 && w[1] < 0).count()
     }
 
     fn resampled(pcm: &[i16], rate: u32) -> Vec<i16> {
@@ -144,10 +143,7 @@ mod tests {
         assert!((0.9..=1.1).contains(&ratio), "amplitude ratio {ratio}");
         // middle() keeps 0.5 s of the 1 kHz tone = 500 cycles.
         let cycles = cycles(&out) as f64;
-        assert!(
-            (cycles - 500.0).abs() / 500.0 < 0.03,
-            "cycles {cycles}"
-        );
+        assert!((cycles - 500.0).abs() / 500.0 < 0.03, "cycles {cycles}");
     }
 
     #[test]
@@ -157,14 +153,21 @@ mod tests {
         let src = tone(10_000.0, 22_050, 1.0, 12_000.0);
         let out = resampled(&src, 22_050);
         let ratio = rms(&middle(&out)) / rms(&middle(&src));
-        assert!(ratio < 0.15, "10 kHz leaked through at {ratio} of its level");
+        assert!(
+            ratio < 0.15,
+            "10 kHz leaked through at {ratio} of its level"
+        );
     }
 
     #[test]
     fn output_length_matches_the_target_rate() {
         let src = tone(440.0, 22_050, 2.0, 8_000.0);
         let out = resampled(&src, 22_050);
-        assert!((out.len() as f64 - 32_000.0).abs() < 4.0, "len {}", out.len());
+        assert!(
+            (out.len() as f64 - 32_000.0).abs() < 4.0,
+            "len {}",
+            out.len()
+        );
         // An already-16k stream must pass through bit-exact.
         let at16 = tone(440.0, 16_000, 0.5, 8_000.0);
         assert_eq!(le_bytes_to_i16(&resample_i16_to_16k(&at16, 16_000)), at16);

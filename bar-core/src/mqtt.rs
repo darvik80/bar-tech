@@ -58,11 +58,7 @@ impl MqttPlugin {
         );
 
         let (host, port) = parse_broker(&cfg.broker)?;
-        let mut opts = MqttOptions::new(
-            format!("extplg_{}", cfg.plugin_id),
-            host,
-            port,
-        );
+        let mut opts = MqttOptions::new(format!("extplg_{}", cfg.plugin_id), host, port);
         opts.set_keep_alive(Duration::from_secs(30));
         opts.set_clean_session(true);
         if !cfg.username.is_empty() {
@@ -110,12 +106,7 @@ impl MqttPlugin {
                         }
                         match serde_json::from_slice::<Value>(&p.payload) {
                             Ok(payload) => {
-                                let _ = tx
-                                    .send(MqttEvent {
-                                        topic,
-                                        payload,
-                                    })
-                                    .await;
+                                let _ = tx.send(MqttEvent { topic, payload }).await;
                             }
                             Err(e) => warn!(%topic, error = %e, "bad mqtt json"),
                         }
@@ -150,11 +141,7 @@ impl MqttPlugin {
         params: Value,
     ) -> Result<()> {
         let id = self.rpc_id.fetch_add(1, Ordering::Relaxed);
-        let topic = format!(
-            "{}/{}/rpc",
-            self.cfg.commands_product_prefix()?,
-            device_id
-        );
+        let topic = format!("{}/{}/rpc", self.cfg.commands_product_prefix()?, device_id);
         let body = json!({
             "id": id,
             "method": method,

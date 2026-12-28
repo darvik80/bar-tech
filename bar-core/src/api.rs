@@ -200,7 +200,11 @@ async fn text_dialog(
         StatusCode::SERVICE_UNAVAILABLE,
         "voice.phase is not full".to_string(),
     ))?;
-    let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let text = body
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
     if text.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "text required".into()));
     }

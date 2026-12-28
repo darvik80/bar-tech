@@ -185,7 +185,10 @@ mod tests {
             pcm.extend(codec.decode(frame).unwrap());
         }
         assert_eq!(pcm.len(), 4 * FRAME_SAMPLES);
-        let energy = pcm.iter().map(|s| i64::from(*s) * i64::from(*s)).sum::<i64>();
+        let energy = pcm
+            .iter()
+            .map(|s| i64::from(*s) * i64::from(*s))
+            .sum::<i64>();
         assert!(energy > 0, "decoded silence");
     }
 }

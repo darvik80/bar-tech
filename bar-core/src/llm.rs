@@ -48,7 +48,12 @@ impl LlmClient {
         })
     }
 
-    fn request_body(&self, messages: &[Value], tools: Option<&[Value]>, require_tools: bool) -> Value {
+    fn request_body(
+        &self,
+        messages: &[Value],
+        tools: Option<&[Value]>,
+        require_tools: bool,
+    ) -> Value {
         let mut body = json!({
             "model": self.model,
             "messages": messages,

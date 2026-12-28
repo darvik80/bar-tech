@@ -110,10 +110,7 @@ impl TtsEngine for CloudTts {
             bytes.get(26).copied().unwrap_or(0),
             bytes.get(27).copied().unwrap_or(0),
         ]);
-        let data_pos = bytes
-            .windows(4)
-            .position(|w| w == b"data")
-            .unwrap_or(36);
+        let data_pos = bytes.windows(4).position(|w| w == b"data").unwrap_or(36);
         let pcm = &bytes[data_pos + 8..];
         let samples: Vec<i16> = pcm
             .chunks_exact(2)
