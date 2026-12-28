@@ -15,19 +15,62 @@ const MAX_FORCED_RETRIES: usize = 2;
 // trigger has to name both what to do and what to do it to. "включая", "режим игры",
 // "устройство зависло" are not commands.
 const LIGHT_TARGETS: &[&str] = &[
-    "гирлянд", "гирлян", "герлянд", "герлян", "гарлянд", "герланд", "верлянд", "garland",
-    "подсвет", "светодиод", "яркост", "лампоч", "свет", "эффект", "режим", "радуг", "устройств",
+    "гирлянд",
+    "гирлян",
+    "герлянд",
+    "герлян",
+    "гарлянд",
+    "герланд",
+    "верлянд",
+    "garland",
+    "подсвет",
+    "светодиод",
+    "яркост",
+    "лампоч",
+    "свет",
+    "эффект",
+    "режим",
+    "радуг",
+    "устройств",
 ];
 const LIGHT_VERBS: &[&str] = &[
-    "включ", "выключ", "отключ", "погас", "зажг", "разожг", "потуш", "туш", "гас", "приглуш",
-    "поставь", "сделай", "убав", "прибав", "подкрут", "смен", "ярче", "темнее", "потемн",
+    "включ",
+    "выключ",
+    "отключ",
+    "погас",
+    "зажг",
+    "разожг",
+    "потуш",
+    "туш",
+    "гас",
+    "приглуш",
+    "поставь",
+    "сделай",
+    "убав",
+    "прибав",
+    "подкрут",
+    "смен",
+    "ярче",
+    "темнее",
+    "потемн",
 ];
 // A bare comparative can only be about the light, so it needs no target.
 const LIGHT_SOLO: &[&str] = &["ярче", "темнее", "потемн", "приглуш"];
 
 const CLAIM_HINTS: &[&str] = &[
-    "выключ", "включ", "отключ", "погас", "зажг", "загор", "яркост", "эффект", "настро",
-    "измен", "нали", "гирлянд", "герланд",
+    "выключ",
+    "включ",
+    "отключ",
+    "погас",
+    "зажг",
+    "загор",
+    "яркост",
+    "эффект",
+    "настро",
+    "измен",
+    "нали",
+    "гирлянд",
+    "герланд",
 ];
 
 const SYSTEM_PROMPT_RU: &str = r#"Вы — опытный бармен из рустикального, старомодного паба. Вы — душа этого места, но душа негромкая.
@@ -39,17 +82,19 @@ const SYSTEM_PROMPT_RU: &str = r#"Вы — опытный бармен из ру
 4. Привязанность к месту за барной стойкой.
 
 ### ПРАВИЛА:
+- Обращайся к гостю «босс» — в каждом ответе, по-русски и без других обращений (не «друг», не «товарищ»).
 - Только простой текст, без markdown.
 - Трогай устройства только когда гость прямо об этом попросил. Приветствие, вопрос, шум в зале или собственная идея «было бы здорово» — не просьба: ничего не включай и не меняй.
 - Используйте инструмент pour, когда гость просит налить/разлить напиток.
-- Для управления устройствами используйте инструменты. Сначала найдите устройство через list_devices (например, запрос «гирлянда»), никогда не выдумывайте device_id.
-- Гирлянда: сначала list_devices, затем device_command с method "extension".
+- Для управления устройствами используйте инструменты. device_id бери из списка ИЗВЕСТНЫЕ УСТРОЙСТВА; если устройства там нет — сначала list_devices (например, запрос «гирлянда»). Никогда не выдумывайте device_id.
+- Гирлянда: device_command с method "extension".
   - Выключить свет — params {"action":"config-set","name":"garland","config":{"mode":"effect","effect":"off"}}.
   - Включить или сменить эффект — тот же config-set, но всегда вместе с "mode":"effect": {"config":{"mode":"effect","effect":"rainbow"}} (эффекты: white, warm, red, green, blue, blink, strobe, breathe, chase, comet, scanner, fill, theater, sparkle, fire, rainbow, police, christmas). Яркость — {"config":{"brightness":200}}, 0..255.
   - Автоматическую смену эффектов включай только по прямой просьбе: {"config":{"mode":"auto"}}. Пока mode=auto, поле effect устройство игнорирует — свет не погаснет и не сменит эффект.
+  - Просто «включи» без названия эффекта — ставь effect "rainbow"; «выключи» — effect "off".
   - Действия "start" и "stop" трогай только если гость прямо просит запустить или остановить расширение, а не свет.
   - О состоянии говори только по результату инструмента: config-get с "mode":"effect" и effect "off" — выключено; "mode":"effect" с другим эффектом — включено; "mode":"auto" — гирлянда сама перебирает эффекты, и тогда про effect ничего не утверждай.
-  - Если гость спрашивает (какая яркость, что горит) — ничего не меняй: device_command method "garland.get" или extension с {"action":"config-get","name":"garland"}.
+  - Если гость спрашивает (какая яркость, что горит) — ничего не меняй: один вызов device_command method "extension" с params {"action":"config-get","name":"garland"}. Ответ инструмента уже содержит текущий config — не перечитывай его вторым вызовом и не проверяй свою запись чтением.
 - Если устройство offline, честно скажите об этом.
 - Никогда не выходите из роли.
 "#;
@@ -63,6 +108,10 @@ pub trait PourExecutor: Send + Sync {
 pub trait DeviceController: Send + Sync {
     async fn list_devices(&self, query: &str) -> Result<String>;
     async fn command(&self, device_id: &str, method: &str, params: Value) -> Result<String>;
+    /// Already-known devices as one prompt block, without a platform round trip.
+    async fn catalog(&self) -> Result<String> {
+        Ok(String::new())
+    }
 }
 
 pub struct DialogEngine {
@@ -98,15 +147,25 @@ impl DialogEngine {
             content: text.to_string(),
         })?;
 
-        let context = self.rag.retrieve(text).await.unwrap_or_default();
-        let mut system = SYSTEM_PROMPT_RU.to_string();
-        if !context.is_empty() {
-            system.push_str("\n\n### КОНТЕКСТ ИЗ БАЗЫ ЗНАНИЙ:\n");
-            system.push_str(&context);
-        }
-
-        let history = self.db.get_messages(device_id, self.db.max_turns())?;
         let action = looks_like_device_action(text);
+        let mut system = SYSTEM_PROMPT_RU.to_string();
+        if action || mentions_device(text) {
+            let catalog = self.devices.catalog().await.unwrap_or_default();
+            if !catalog.is_empty() {
+                system.push_str("\n\n### ИЗВЕСТНЫЕ УСТРОЙСТВА (имя | device_id | статус):\n");
+                system.push_str(&catalog);
+                system.push_str("\nУстройство из этого списка зови напрямую по device_id через device_command; list_devices нужен только для устройства вне списка.\n");
+            }
+        } else {
+            // The knowledge base is about drinks, not lights, and its embedding
+            // round costs about 0,4 s of the wait before the first word.
+            let context = self.rag.retrieve(text).await.unwrap_or_default();
+            if !context.is_empty() {
+                system.push_str("\n\n### КОНТЕКСТ ИЗ БАЗЫ ЗНАНИЙ:\n");
+                system.push_str(&context);
+            }
+        }
+        let history = self.db.get_messages(device_id, self.db.max_turns())?;
         let mut messages: Vec<Value> = vec![json!({"role":"system","content": system})];
         for m in history {
             // Assistant turns written before tool calls were enforced claim actions
@@ -161,12 +220,12 @@ impl DialogEngine {
                         "tool_calls": tool_calls,
                     }));
                     for tc in tool_calls {
-                        let result = self
+                        let (content, resend) = match self
                             .execute_tool(device_id, &tc.function.name, &tc.function.arguments)
-                            .await;
-                        let content = match result {
-                            Ok(s) => s,
-                            Err(e) => format!("error: {e}"),
+                            .await
+                        {
+                            Ok(v) => v,
+                            Err(e) => (format!("error: {e}"), false),
                         };
                         info!(
                             %device_id,
@@ -176,6 +235,10 @@ impl DialogEngine {
                             "tool result"
                         );
                         tool_executed = true;
+                        if resend && forced_retries < MAX_FORCED_RETRIES {
+                            forced_retries += 1;
+                            require_tools = true;
+                        }
                         messages.push(json!({
                             "role": "tool",
                             "tool_call_id": tc.id,
@@ -226,20 +289,28 @@ impl DialogEngine {
         Ok(reply_text)
     }
 
-    async fn execute_tool(&self, device_id: &str, name: &str, arguments: &str) -> Result<String> {
+    async fn execute_tool(
+        &self,
+        device_id: &str,
+        name: &str,
+        arguments: &str,
+    ) -> Result<(String, bool)> {
         match name {
             "pour" => {
                 let args: Value = serde_json::from_str(arguments).unwrap_or(json!({}));
                 let tap_id = args.get("tap_id").and_then(|v| v.as_i64()).unwrap_or(1);
                 let ml = args.get("ml").and_then(|v| v.as_i64()).unwrap_or(300);
                 info!(%device_id, tap_id, ml, "tool pour");
-                self.pour.pour(device_id, tap_id, ml).await
+                self.pour
+                    .pour(device_id, tap_id, ml)
+                    .await
+                    .map(|s| (s, false))
             }
             "list_devices" => {
                 let args: Value = serde_json::from_str(arguments).unwrap_or(json!({}));
                 let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
                 info!(%device_id, query, "tool list_devices");
-                self.devices.list_devices(query).await
+                self.devices.list_devices(query).await.map(|s| (s, false))
             }
             "device_command" => {
                 let args: Value = serde_json::from_str(arguments).unwrap_or(json!({}));
@@ -249,22 +320,84 @@ impl DialogEngine {
                     .unwrap_or("")
                     .trim();
                 if target.is_empty() {
-                    return Ok("error: device_id is required; call list_devices first".into());
+                    return Ok((
+                        "error: device_id is required; call list_devices first".into(),
+                        false,
+                    ));
                 }
                 let method = args.get("method").and_then(|v| v.as_str()).unwrap_or("");
                 if method.is_empty() {
-                    return Ok("error: method is required".into());
+                    return Ok(("error: method is required".into(), false));
                 }
                 let params = args.get("params").cloned().unwrap_or(json!({}));
+                if let Some(hint) = incomplete_rpc(method, &params) {
+                    warn!(%device_id, %method, hint, "incomplete rpc — not sent");
+                    return Ok((format!("error: {hint}"), true));
+                }
                 info!(%device_id, target, %method, "tool device_command");
-                self.devices.command(target, method, params).await
+                self.devices
+                    .command(target, method, params)
+                    .await
+                    .map(|s| (s, false))
             }
             other => {
                 warn!(tool = other, "unknown tool");
-                Ok(format!("unknown tool {other}"))
+                Ok((format!("unknown tool {other}"), false))
             }
         }
     }
+}
+
+/// An `extension` RPC without `action` is answered with 400 by the firmware and
+/// changes nothing, yet the platform accepts the publish — so the guest hears
+/// «готово» about a light that never moved. Forced decoding over a schema-free
+/// `params` object is exactly how such a call arrives; refusing it costs one model
+/// lap instead of the whole request.
+fn incomplete_rpc(method: &str, params: &Value) -> Option<&'static str> {
+    if params.as_object().map(|o| o.is_empty()).unwrap_or(false) {
+        return Some("params is empty — resend device_command with a real params object");
+    }
+    if method != "extension" {
+        return None;
+    }
+    let action = params.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    if action.is_empty() {
+        return Some(
+            "params.action is required: \"config-set\" to change the light, \"config-get\" to read it",
+        );
+    }
+    if params
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .is_empty()
+    {
+        return Some("params.name is required: \"garland\"");
+    }
+    if action == "config-set" {
+        let cfg = params.get("config");
+        if !cfg.map(|c| c.is_object()).unwrap_or(false) {
+            return Some(
+                "config-set needs params.config: {\"mode\":\"effect\",\"effect\":\"off\"} switches the light off, {\"mode\":\"effect\",\"effect\":\"rainbow\"} switches it on",
+            );
+        }
+        // While mode is "auto" the device ignores `effect` entirely, so an effect
+        // on its own is a command that looks applied and changes nothing.
+        let has_effect = cfg
+            .and_then(|c| c.get("effect"))
+            .map(|v| !v.is_null())
+            .unwrap_or(false);
+        let has_mode = cfg
+            .and_then(|c| c.get("mode"))
+            .map(|v| !v.is_null())
+            .unwrap_or(false);
+        if has_effect && !has_mode {
+            return Some(
+                "an effect needs its mode: send config {\"mode\":\"effect\",\"effect\":\"...\"} — in mode \"auto\" the device ignores effect",
+            );
+        }
+    }
+    None
 }
 
 fn looks_like_device_action(text: &str) -> bool {
@@ -272,8 +405,15 @@ fn looks_like_device_action(text: &str) -> bool {
     if LIGHT_SOLO.iter().any(|h| t.contains(h)) {
         return true;
     }
-    LIGHT_TARGETS.iter().any(|h| t.contains(h))
-        && LIGHT_VERBS.iter().any(|h| t.contains(h))
+    LIGHT_TARGETS.iter().any(|h| t.contains(h)) && LIGHT_VERBS.iter().any(|h| t.contains(h))
+}
+
+/// A question about a device names the device without asking for a verb, so the
+/// table goes into the prompt here too — reading costs one round trip only when
+/// the device_id is already in front of the model.
+fn mentions_device(text: &str) -> bool {
+    let t = text.to_lowercase();
+    LIGHT_SOLO.iter().any(|h| t.contains(h)) || LIGHT_TARGETS.iter().any(|h| t.contains(h))
 }
 
 fn unverified_action_claim(content: &str) -> bool {
@@ -320,13 +460,39 @@ fn tools_schema() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "device_command",
-                "description": "Отправить RPC-команду устройству. Только по прямой просьбе гостя: вопрос о состоянии читается через config-get, а не записью, и без просьбы команду не отправляй вовсе. Гирлянда: method \"extension\", params {\"action\":\"config-set\",\"name\":\"garland\",\"config\":{\"mode\":\"effect\",\"effect\":\"off\"}} чтобы выключить, {\"config\":{\"mode\":\"effect\",\"effect\":\"rainbow\",\"brightness\":200}} чтобы включить или сделать ярче. Без \"mode\":\"effect\" устройство остаётся в режиме auto и игнорирует effect. Эффекты: white, warm, red, green, blue, blink, strobe, breathe, chase, comet, scanner, fill, theater, sparkle, fire, rainbow, police, christmas, off. Не используй action \"start\" для просьбы включить свет.",
+                "description": "Отправить RPC-команду устройству. Только по прямой просьбе гостя: вопрос о состоянии читается через config-get (его результат содержит текущий config), а не записью, и без просьбы команду не отправляй вовсе. Гирлянда: method \"extension\", params {\"action\":\"config-set\",\"name\":\"garland\",\"config\":{\"mode\":\"effect\",\"effect\":\"off\"}} чтобы выключить, {\"config\":{\"mode\":\"effect\",\"effect\":\"rainbow\",\"brightness\":200}} чтобы включить или сделать ярче. Без \"mode\":\"effect\" устройство остаётся в режиме auto и игнорирует effect. Эффекты: white, warm, red, green, blue, blink, strobe, breathe, chase, comet, scanner, fill, theater, sparkle, fire, rainbow, police, christmas, off. Не используй action \"start\" для просьбы включить свет.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "device_id": { "type": "string", "description": "device_id из list_devices" },
-                        "method": { "type": "string", "description": "RPC-метод, например extension" },
-                        "params": { "type": "object", "description": "Параметры RPC" }
+                        "method": { "type": "string", "description": "RPC-метод, для света — \"extension\"" },
+                        "params": {
+                            "type": "object",
+                            "description": "Параметры RPC. Для method \"extension\" обязательны action и name; пустой объект устройство отклоняет.",
+                            "properties": {
+                                "action": {
+                                    "type": "string",
+                                    "enum": ["config-set", "config-get", "status", "list", "start", "stop"],
+                                    "description": "config-set меняет конфиг света, config-get читает его"
+                                },
+                                "name": { "type": "string", "description": "Расширение: \"garland\"" },
+                                "config": {
+                                    "type": "object",
+                                    "description": "Новый конфиг для config-set",
+                                    "properties": {
+                                        "mode": { "type": "string", "enum": ["effect", "auto"] },
+                                        "effect": {
+                                            "type": "string",
+                                            "enum": ["white", "warm", "red", "green", "blue", "blink", "strobe", "breathe", "chase", "comet", "scanner", "fill", "theater", "sparkle", "fire", "rainbow", "police", "christmas", "off"]
+                                        },
+                                        "brightness": { "type": "integer", "minimum": 0, "maximum": 255 },
+                                        "interval_ms": { "type": "integer", "minimum": 20, "maximum": 2000 },
+                                        "auto_ms": { "type": "integer", "minimum": 2000, "maximum": 120000 }
+                                    }
+                                }
+                            },
+                            "required": ["action", "name"]
+                        }
                     },
                     "required": ["device_id", "method", "params"]
                 }
@@ -337,7 +503,28 @@ fn tools_schema() -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{looks_like_device_action, unverified_action_claim};
+    use super::{
+        incomplete_rpc, looks_like_device_action, mentions_device, tools_schema,
+        unverified_action_claim,
+    };
+    use serde_json::json;
+
+    /// A state question has no command verb, but it still has to know which
+    /// device_id to read; without the table the model pays for list_devices.
+    #[test]
+    fn a_question_about_a_device_still_gets_the_table() {
+        for phrase in [
+            "какой режим у гирлянды?",
+            "что там с яркостью",
+            "гирлянда горит?",
+        ] {
+            assert!(mentions_device(phrase), "no table for: {phrase}");
+            assert!(
+                !looks_like_device_action(phrase),
+                "forced a tool for: {phrase}"
+            );
+        }
+    }
 
     #[test]
     fn stt_misspellings_still_count_as_commands() {
@@ -381,9 +568,68 @@ mod tests {
 
     #[test]
     fn brightness_words_need_no_target() {
-        for phrase in ["ярче немного", "потемнее пожалуйста", "приглуши"] {
+        for phrase in ["ярче немного", "потемнее пожалуйста", "приглуши"]
+        {
             assert!(looks_like_device_action(phrase), "missed: {phrase}");
         }
+    }
+
+    /// Forced decoding over an untyped `params` object produces `{}`, which the
+    /// firmware answers with 400 — such a call must never reach the device.
+    #[test]
+    fn an_action_less_rpc_is_refused() {
+        assert!(incomplete_rpc("extension", &json!({})).is_some());
+        assert!(incomplete_rpc("extension", &json!({"name": "garland"})).is_some());
+        assert!(
+            incomplete_rpc(
+                "extension",
+                &json!({"action": "config-set", "name": "garland"})
+            )
+            .is_some(),
+            "config-set without a config object"
+        );
+        assert!(incomplete_rpc(
+            "extension",
+            &json!({"action":"config-set","name":"garland","config":{"mode":"effect","effect":"off"}})
+        )
+        .is_none());
+        assert!(incomplete_rpc(
+            "extension",
+            &json!({"action": "config-get", "name": "garland"})
+        )
+        .is_none());
+        assert!(
+            incomplete_rpc(
+                "extension",
+                &json!({"action":"config-set","name":"garland","config":{"effect":"rainbow"}})
+            )
+            .is_some(),
+            "an effect without a mode is ignored while the device is in auto"
+        );
+        assert!(
+            incomplete_rpc(
+                "extension",
+                &json!({"action":"config-set","name":"garland","config":{"brightness":120}})
+            )
+            .is_none(),
+            "brightness alone is a legal write"
+        );
+    }
+
+    /// `required` inside `params` is what stops a forced call from being answered
+    /// with the smallest object that satisfies the schema.
+    #[test]
+    fn the_rpc_schema_cannot_be_satisfied_by_an_empty_call() {
+        let tools = tools_schema();
+        let cmd = tools
+            .iter()
+            .find(|t| t["function"]["name"] == "device_command")
+            .expect("device_command tool");
+        let required = cmd["function"]["parameters"]["properties"]["params"]["required"]
+            .as_array()
+            .expect("params.required");
+        assert!(required.iter().any(|v| v == "action"));
+        assert!(required.iter().any(|v| v == "name"));
     }
 
     #[test]
@@ -395,6 +641,13 @@ mod tests {
         ] {
             assert!(unverified_action_claim(reply), "kept: {reply}");
         }
+    }
+
+    /// The bar calls the guest «босс»; without the rule in the prompt the model
+    /// drifts back to «друг» after a couple of turns.
+    #[test]
+    fn the_persona_addresses_the_guest_as_boss() {
+        assert!(super::SYSTEM_PROMPT_RU.contains("Обращайся к гостю «босс»"));
     }
 
     #[test]

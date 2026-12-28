@@ -3,7 +3,8 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
-use tracing::info;
+use std::time::SystemTime;
+use tracing::{info, warn};
 
 use crate::config::DevicesConfig;
 use crate::dialog::DeviceController;
@@ -14,10 +15,7 @@ fn stem(s: &str) -> String {
     s.trim()
         .to_lowercase()
         .trim_end_matches(|c: char| {
-            matches!(
-                c,
-                'а' | 'я' | 'ы' | 'и' | 'у' | 'ю' | 'е' | 'о' | 'ь' | 'й'
-            )
+            matches!(c, 'а' | 'я' | 'ы' | 'и' | 'у' | 'ю' | 'е' | 'о' | 'ь' | 'й')
         })
         .to_string()
 }
@@ -36,9 +34,46 @@ pub struct DeviceRegistry {
     product_id: String,
     aliases: Vec<(String, String)>,
     devices: RwLock<HashMap<String, DeviceInfo>>,
+    last_sync: RwLock<Option<SystemTime>>,
+}
+
+/// Discovery is a platform round trip inside the guest's turn, and a device that
+/// was there a minute ago is still there; a command against a stale entry fails
+/// with a real error and the model then refreshes on its own.
+pub const DISCOVERY_TTL_SEC: u64 = 60;
+
+/// Both kinds of call wait for the device. A read needs the value; a write needs
+/// to know it landed, because `queued` lets the bar promise a guest a light that
+/// the firmware answered `400` to. The bench device answers in under 200 ms.
+const RPC_WAIT_TIMEOUT_MS: u64 = 5_000;
+
+/// `config-get`, `garland.get`, `status` — anything that asks rather than writes,
+/// which decides how the device's answer is phrased back to the model.
+fn is_read(method: &str, params: &Value) -> bool {
+    let action = params.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    let needle = if action.is_empty() { method } else { action };
+    let needle = needle.to_lowercase();
+    needle.contains("get") || needle.contains("status") || needle.ends_with("list")
 }
 
 impl DeviceRegistry {
+    pub fn needs_sync(&self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        match *self.last_sync.read().unwrap() {
+            Some(at) => at
+                .elapsed()
+                .map(|e| e.as_secs() >= DISCOVERY_TTL_SEC)
+                .unwrap_or(true),
+            None => true,
+        }
+    }
+
+    pub fn mark_synced(&self) {
+        *self.last_sync.write().unwrap() = Some(SystemTime::now());
+    }
+
     pub fn new(cfg: &DevicesConfig, product_id: &str) -> Self {
         let aliases: Vec<(String, String)> = cfg
             .aliases
@@ -59,6 +94,7 @@ impl DeviceRegistry {
             product_id: product_id.to_string(),
             aliases,
             devices: RwLock::new(devices),
+            last_sync: RwLock::new(None),
         }
     }
 
@@ -227,18 +263,29 @@ impl MqttDeviceController {
             discovery,
         }
     }
+
+    /// One platform discovery page into the cache; a failed call leaves it as is.
+    async fn sync_once(&self) {
+        match self
+            .discovery
+            .list_devices(self.registry.product_id())
+            .await
+        {
+            Ok(items) => {
+                info!(count = items.len(), "discovery list_devices synced");
+                self.registry.sync_discovered(&items);
+                self.registry.mark_synced();
+            }
+            Err(e) => warn!(error = %e, "discovery failed — keeping the cached table"),
+        }
+    }
 }
 
 #[async_trait]
 impl DeviceController for MqttDeviceController {
     async fn list_devices(&self, query: &str) -> Result<String> {
-        if self.registry.enabled {
-            let items = self
-                .discovery
-                .list_devices(self.registry.product_id())
-                .await?;
-            info!(count = items.len(), "discovery list_devices synced");
-            self.registry.sync_discovered(&items);
+        if self.registry.needs_sync() {
+            self.sync_once().await;
         }
         let devices = self.registry.search(query);
         let items: Vec<Value> = devices
@@ -255,11 +302,46 @@ impl DeviceController for MqttDeviceController {
         Ok(json!({ "devices": items }).to_string())
     }
 
-    async fn command(&self, device_id: &str, method: &str, params: Value) -> Result<String> {
-        let dev = self
+    /// The cached table, so a command for a known device costs one model call
+    /// instead of a discovery round plus a `list_devices` tool call.
+    async fn catalog(&self) -> Result<String> {
+        let lines: Vec<String> = self
             .registry
-            .find(device_id)
-            .ok_or_else(|| anyhow!("unknown device '{device_id}'; call list_devices first"))?;
+            .all()
+            .iter()
+            .take(24)
+            .map(|d| {
+                let name = if d.name.is_empty() {
+                    d.device_id.as_str()
+                } else {
+                    d.name.as_str()
+                };
+                let status = if d.status.is_empty() {
+                    "unknown"
+                } else {
+                    d.status.as_str()
+                };
+                format!("{name} | {} | {status}", d.device_id)
+            })
+            .collect();
+        Ok(lines.join("\n"))
+    }
+
+    async fn command(&self, device_id: &str, method: &str, params: Value) -> Result<String> {
+        let dev = match self.registry.find(device_id) {
+            Some(dev) => dev,
+            None => {
+                // Inside the cache window a name the table never saw is either a
+                // typo or a device that joined after the sync, and only one of
+                // those costs a round trip to tell apart.
+                if self.registry.enabled {
+                    self.sync_once().await;
+                }
+                self.registry.find(device_id).ok_or_else(|| {
+                    anyhow!("unknown device '{device_id}'; call list_devices first")
+                })?
+            }
+        };
         if dev.status == "offline" {
             return Err(anyhow!("device {} is offline", dev.device_id));
         }
@@ -269,34 +351,67 @@ impl DeviceController for MqttDeviceController {
             dev.product_id.trim().to_string()
         };
         if product_id.is_empty() {
-            return Err(anyhow!(
-                "product_id missing for device '{}'",
-                dev.device_id
-            ));
+            return Err(anyhow!("product_id missing for device '{}'", dev.device_id));
         }
+        let read = is_read(method, &params);
         let res = self
             .discovery
-            .invoke_rpc(&product_id, &dev.device_id, method, params, false, 0)
+            .invoke_rpc(
+                &product_id,
+                &dev.device_id,
+                method,
+                params.clone(),
+                true,
+                RPC_WAIT_TIMEOUT_MS,
+            )
             .await?;
-        let request_id = res
-            .get("request_id")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
+        let request_id = res.get("request_id").and_then(|v| v.as_u64()).unwrap_or(0);
         let status = res
             .get("status")
             .and_then(|v| v.as_str())
-            .unwrap_or("pending");
+            .unwrap_or("unknown");
+        let code = res.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+        let message = res
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("no answer");
         info!(
             device_id = %dev.device_id,
             %method,
             request_id,
             status,
-            "device command queued via discovery"
+            code,
+            read,
+            params = %params,
+            "device rpc answered via discovery"
         );
-        Ok(format!(
-            "command '{method}' queued for {} (request_id={request_id}, status={status})",
-            dev.device_id
-        ))
+        if read {
+            if status == "ok" {
+                let data = res.get("data").cloned().unwrap_or(Value::Null);
+                return Ok(format!(
+                    "'{method}' on {} answered with {data}",
+                    dev.device_id
+                ));
+            }
+            return Ok(format!(
+                "'{method}' on {} got no answer (status={status}, message={message}) — the state is unknown: say so, guess nothing and write nothing",
+                dev.device_id
+            ));
+        }
+        Ok(match status {
+            "ok" => format!(
+                "'{method}' applied on {} (request_id={request_id})",
+                dev.device_id
+            ),
+            "timeout" => format!(
+                "'{method}' reached {} but the device stayed silent for {} ms (request_id={request_id}) — say it may not have applied, do not claim it is done",
+                dev.device_id, RPC_WAIT_TIMEOUT_MS
+            ),
+            other => format!(
+                "'{method}' for {} was refused: status={other} code={code} message={message} — nothing changed on the device, tell the guest what the device asked for",
+                dev.device_id
+            ),
+        })
     }
 }
 
@@ -315,6 +430,33 @@ mod tests {
             },
             "Main",
         )
+    }
+
+    /// A tool call inside the window is answered from memory: the platform round
+    /// trip belongs to the sync, not to the guest's turn.
+    #[test]
+    fn a_fresh_table_needs_no_platform_call() {
+        let reg = registry();
+        assert!(reg.needs_sync());
+        reg.mark_synced();
+        assert!(!reg.needs_sync());
+    }
+
+    /// A read has to come back with a value and a write with a verdict; both are
+    /// phrased from the device's answer, so `is_read` decides the wording.
+    #[test]
+    fn reads_and_writes_are_told_apart() {
+        assert!(is_read(
+            "extension",
+            &json!({"action": "config-get", "name": "garland"})
+        ));
+        assert!(is_read("garland.get", &json!({})));
+        assert!(is_read("status", &json!({})));
+        assert!(!is_read(
+            "extension",
+            &json!({"action": "config-set", "config": {"effect": "theater"}})
+        ));
+        assert!(!is_read("extension", &json!({"action": "start"})));
     }
 
     #[test]
