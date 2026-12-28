@@ -61,7 +61,6 @@ pub struct LocalTts {
     binary: PathBuf,
     model_path: PathBuf,
 }
-
 impl LocalTts {
     pub fn new(cfg: &TtsLocalConfig) -> Result<Self> {
         let model = PathBuf::from(&cfg.model_dir).join(format!("{}.onnx", cfg.voice));
@@ -112,6 +111,56 @@ impl TtsEngine for LocalTts {
     }
 }
 
+/// Piper's own HTTP server (`python -m piper_tts.http_server`) holds the voice in
+/// memory, so an answer costs one synthesis instead of a Python interpreter, an
+/// ONNX model load and a phonemizer for every sentence — measured here at 1,2 s
+/// warm against 3,2 s cold and 8,5 s under load.
+pub struct PiperHttpTts {
+    http: Client,
+    url: String,
+}
+
+impl PiperHttpTts {
+    pub fn new(cfg: &TtsLocalConfig) -> Result<Self> {
+        let base = cfg.base_url.trim().trim_end_matches('/');
+        if base.is_empty() {
+            return Err(anyhow!("tts.local.base_url is empty"));
+        }
+        Ok(Self {
+            http: Client::new(),
+            url: format!("{base}/synthesize"),
+        })
+    }
+}
+
+#[async_trait]
+impl TtsEngine for PiperHttpTts {
+    async fn synthesize(&self, text: &str) -> Result<Vec<u8>> {
+        let started = std::time::Instant::now();
+        let resp = self
+            .http
+            .post(&self.url)
+            .json(&serde_json::json!({ "text": text }))
+            .send()
+            .await
+            .context("piper http server unreachable")?;
+        let status = resp.status();
+        let body = resp.bytes().await?;
+        if !status.is_success() {
+            let short: String = String::from_utf8_lossy(&body).chars().take(200).collect();
+            return Err(anyhow!("local tts {status}: {short}"));
+        }
+        let pcm = parse_wav_to_i16(&body)?;
+        let rate = wav_sample_rate(&body).unwrap_or(22050);
+        info!(
+            src_rate = rate,
+            ms = started.elapsed().as_millis(),
+            "piper http synth ok"
+        );
+        Ok(resample_i16_to_16k(&pcm, rate))
+    }
+}
+
 fn wav_sample_rate(wav: &[u8]) -> Option<u32> {
     if wav.len() < 28 {
         return None;
@@ -133,4 +182,60 @@ fn parse_wav_to_i16(wav: &[u8]) -> Result<Vec<i16>> {
         .chunks_exact(2)
         .map(|c| i16::from_le_bytes([c[0], c[1]]))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn cfg(base_url: &str) -> TtsLocalConfig {
+        TtsLocalConfig {
+            binary_path: String::new(),
+            model_dir: String::new(),
+            voice: String::new(),
+            base_url: base_url.to_string(),
+        }
+    }
+
+    async fn serve_wav(wav: Vec<u8>) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = sock.read(&mut buf).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: audio/wav\r\ncontent-length: {}\r\n\r\n",
+                wav.len()
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(&wav).await;
+        });
+        port
+    }
+
+    /// The voice answers at its own rate; the face only understands 16 kHz, so a
+    /// reply that skips resampling arrives sped up and unreadable.
+    #[tokio::test]
+    async fn a_warm_piper_reply_lands_at_the_faces_rate() {
+        let tone: Vec<u8> = (0..22050)
+            .flat_map(|i| (((i as f64 * 0.05).sin() * 8000.0) as i16).to_le_bytes())
+            .collect();
+        let port = serve_wav(pcm16_to_wav(&tone, 22050)).await;
+
+        let tts = PiperHttpTts::new(&cfg(&format!("http://127.0.0.1:{port}/"))).unwrap();
+        let out = tts.synthesize("здесь я, за стойкой").await.unwrap();
+        let secs = out.len() as f64 / (16000.0 * 2.0);
+        assert!(
+            (secs - 1.0).abs() < 0.15,
+            "expected ~1s of 16k pcm, got {secs}s"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_serverless_config_is_rejected_before_any_request() {
+        assert!(PiperHttpTts::new(&cfg("")).is_err());
+    }
 }

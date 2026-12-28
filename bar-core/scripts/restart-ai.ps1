@@ -1,8 +1,10 @@
 ﻿# Start/stop the local speech services bar-core needs: STT (whisper.cpp server)
-# and TTS (piper CLI). The dialog LLM is a cloud provider (llm.provider in
+# and TTS (piper HTTP server). The dialog LLM is a cloud provider (llm.provider in
 # config.yaml), so llama-server is no longer managed here.
 # Host/port/language come from stt.local.*, binaries from stt.server.* and
 # tts.local.* (BAR_* environment variables override either).
+# An empty tts.local.base_url keeps the old behaviour: bar-core spawns the piper
+# CLI per reply, which pays for a model load every answer.
 param(
     [ValidateSet("start", "stop", "restart", "status")]
     [string]$Action = "restart",
@@ -13,6 +15,7 @@ param(
     [string]$ConfigPath = "",
     [string]$WhisperServer = "",
     [string]$WhisperModel = "",
+    [string]$PiperPython = "",
     [int]$WhisperThreads = 0,
     [int]$StartupTimeoutSec = 120
 )
@@ -90,6 +93,10 @@ $SttPort = if ($SttBaseUri.Port -gt 0) { $SttBaseUri.Port } else { 8082 }
 $SttRoot = "{0}://{1}:{2}" -f $SttBaseUri.Scheme, $SttHost, $SttPort
 $SttLanguage = Resolve-Setting -Value "" -EnvName "BAR_STT_LANGUAGE" -Section "stt" -Key "language" -Default "ru"
 
+# sherpa-onnx streaming server: started by its own launcher, only reported here.
+# The full voice phase transcribes through it and falls back to whisper without it.
+$SttStreamUrl = Resolve-Setting -Value "" -EnvName "BAR_STT_STREAM_URL" -Section "stt" -Key "stream_url" -Default ""
+
 $WhisperServer = Resolve-Setting -Value $WhisperServer -EnvName "BAR_WHISPER_SERVER" -Section "stt" -Key "binary_path"
 $WhisperModel = Resolve-Setting -Value $WhisperModel -EnvName "BAR_WHISPER_MODEL" -Section "stt" -Key "model_path"
 
@@ -107,6 +114,26 @@ $SttErrLog = Join-Path $LogDir "whisper-server.err.log"
 $PiperExe = Resolve-Setting -Value "" -EnvName "BAR_PIPER_EXE" -Section "tts" -Key "binary_path"
 $PiperModelDir = Resolve-Setting -Value "" -EnvName "BAR_PIPER_MODEL_DIR" -Section "tts" -Key "model_dir"
 $PiperVoice = Resolve-Setting -Value "" -EnvName "BAR_PIPER_VOICE" -Section "tts" -Key "voice"
+
+# First indented `base_url:` inside the `tts:` block, i.e. `tts.local.base_url`:
+# config.yaml writes `local:` before `cloud:`.
+$TtsBaseUrl = Resolve-Setting -Value "" -EnvName "BAR_TTS_BASE_URL" -Section "tts" -Key "base_url" -Default ""
+if (-not $PiperPython) {
+    $PiperPython = [Environment]::GetEnvironmentVariable("BAR_PIPER_PYTHON")
+}
+
+$TtsHost = ""
+$TtsPort = 0
+$TtsRoot = ""
+if ($TtsBaseUrl) {
+    $TtsBaseUri = [Uri]$TtsBaseUrl
+    $TtsHost = $TtsBaseUri.Host
+    $TtsPort = if ($TtsBaseUri.Port -gt 0) { $TtsBaseUri.Port } else { 5009 }
+    $TtsRoot = "{0}://{1}:{2}" -f $TtsBaseUri.Scheme, $TtsHost, $TtsPort
+}
+
+$TtsOutLog = Join-Path $LogDir "piper-server.log"
+$TtsErrLog = Join-Path $LogDir "piper-server.err.log"
 
 # --- STT helpers ---
 
@@ -146,6 +173,16 @@ function Show-SttStatus {
     } catch {
         if ($_.Exception.Response) { $inferred = "http {0}" -f [int]$_.Exception.Response.StatusCode }
         else { $inferred = "no answer" }
+    }
+    if ($SttStreamUrl) {
+        $streamUri = [Uri]$SttStreamUrl
+        $streamPort = if ($streamUri.Port -gt 0) { $streamUri.Port } else { 6006 }
+        $streamOwner = Get-PortOwner -Port $streamPort
+        if ($streamOwner) {
+            Write-Host ("STT: stream server up (pid={0}, {1})" -f $streamOwner, $SttStreamUrl)
+        } else {
+            Write-Host ("STT: stream server DOWN ({0}) - full phase falls back to whisper" -f $SttStreamUrl)
+        }
     }
     if ($ready) {
         Write-Host ("STT: ready (pid={0}, {1}, model={2}, lang={3}, root={4})" -f $pids, $SttRoot, $WhisperModel, $SttLanguage, $inferred)
@@ -285,27 +322,140 @@ function Get-PiperPaths {
     }
 }
 
+function Get-PiperServerProcesses {
+    return @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -and ($_.CommandLine -match "piper_tts\.http_server") } |
+        ForEach-Object { [pscustomobject]@{ Id = [int]$_.ProcessId } })
+}
+
+function Get-PiperPython {
+    param([string]$Exe)
+    if ($PiperPython) {
+        $given = [System.IO.Path]::GetFullPath($PiperPython)
+        if (-not (Test-Path -LiteralPath $given)) {
+            throw "TTS: python not found: $given"
+        }
+        return $given
+    }
+    # pip installs piper.exe as a console script in <prefix>\Scripts, so the
+    # interpreter is its grandparent.
+    $candidate = Join-Path (Split-Path -Parent (Split-Path -Parent $Exe)) "python.exe"
+    if (-not (Test-Path -LiteralPath $candidate)) {
+        throw "TTS: cannot find the python that owns $Exe; pass -PiperPython or set BAR_PIPER_PYTHON"
+    }
+    return $candidate
+}
+
+function Test-TtsReady {
+    if (-not (Get-PortOwner -Port $TtsPort)) { return $false }
+    try {
+        $resp = Invoke-WebRequest -Uri "$TtsRoot/health" -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop
+        return $resp.StatusCode -eq 200
+    } catch {
+        return $false
+    }
+}
+
 function Show-TtsStatus {
     $paths = Get-PiperPaths
-    Write-Host ("TTS: ready (piper CLI, voice={0}, model={1})" -f $PiperVoice, $paths.Model)
-    Write-Host "TTS: piper is invoked per request by bar-core; no daemon is required"
-    return $true
+    if (-not $TtsBaseUrl) {
+        Write-Host ("TTS: CLI mode (voice={0}, model={1}); set tts.local.base_url for a warm server" -f $PiperVoice, $paths.Model)
+        return $true
+    }
+    $procs = @(Get-PiperServerProcesses)
+    $pids = if ($procs.Count -gt 0) { ($procs | ForEach-Object { $_.Id }) -join "," } else { "none" }
+    if (Test-TtsReady) {
+        Write-Host ("TTS: ready (pid={0}, {1}, voice={2}, model={3})" -f $pids, $TtsRoot, $PiperVoice, $paths.Model)
+        return $true
+    }
+    Write-Host ("TTS: down (pid={0}, {1})" -f $pids, $TtsRoot)
+    return $false
 }
 
 function Stop-Tts {
-    $procs = @(Get-Process -Name "piper", "piper-tts" -ErrorAction SilentlyContinue)
-    if ($procs.Count -eq 0) {
-        Write-Host "TTS: no lingering piper processes"
-        return
+    $stopped = 0
+    foreach ($p in @(Get-PiperServerProcesses)) {
+        Write-Host ("TTS: stopping server pid {0}" -f $p.Id)
+        Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+        $stopped++
     }
-    foreach ($p in $procs) {
+    foreach ($p in @(Get-Process -Name "piper", "piper-tts" -ErrorAction SilentlyContinue)) {
         Write-Host ("TTS: stopping lingering pid {0}" -f $p.Id)
         Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+        $stopped++
+    }
+    if ($stopped -eq 0) {
+        Write-Host "TTS: not running"
+        return
     }
     Write-Host "TTS: stopped"
 }
 
 function Start-Tts {
+    if (-not $TtsBaseUrl) { return Start-TtsCli }
+
+    $paths = Get-PiperPaths
+    $python = Get-PiperPython -Exe $paths.Exe
+
+    $existing = @(Get-PiperServerProcesses)
+    if ($existing.Count -gt 0) {
+        if (Test-TtsReady) {
+            Write-Host ("TTS: already running (pid={0}, {1})" -f $existing[0].Id, $TtsRoot)
+            return
+        }
+        Write-Host "TTS: stale piper server process found, restarting"
+        Stop-Tts
+    }
+
+    $owner = Get-PortOwner -Port $TtsPort
+    if ($owner) {
+        throw ("TTS: port {0} is already in use by pid {1}" -f $TtsPort, $owner)
+    }
+
+    New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+    $serverArgs = @(
+        (Quote-Arg "-m"), (Quote-Arg "piper_tts.http_server"),
+        (Quote-Arg "--host"), (Quote-Arg $TtsHost),
+        (Quote-Arg "--port"), (Quote-Arg ([string]$TtsPort)),
+        (Quote-Arg "-m"), (Quote-Arg $paths.Model)
+    )
+    Write-Host ("TTS: starting piper server on {0} model={1}" -f $TtsRoot, $paths.Model)
+    $oldBlas = $env:OPENBLAS_NUM_THREADS
+    $oldOmp = $env:OMP_NUM_THREADS
+    try {
+        # Unpinned BLAS makes piper fail on long Russian text ("Memory allocation
+        # still failed after 10 retries"), and the child inherits this environment.
+        $env:OPENBLAS_NUM_THREADS = "1"
+        $env:OMP_NUM_THREADS = "1"
+        $proc = Start-Process -FilePath $python `
+            -ArgumentList $serverArgs `
+            -WorkingDirectory (Split-Path -Parent $paths.Model) `
+            -WindowStyle Hidden `
+            -RedirectStandardOutput $TtsOutLog `
+            -RedirectStandardError $TtsErrLog `
+            -PassThru
+    } finally {
+        if ($null -eq $oldBlas) { Remove-Item Env:OPENBLAS_NUM_THREADS -ErrorAction SilentlyContinue } else { $env:OPENBLAS_NUM_THREADS = $oldBlas }
+        if ($null -eq $oldOmp) { Remove-Item Env:OMP_NUM_THREADS -ErrorAction SilentlyContinue } else { $env:OMP_NUM_THREADS = $oldOmp }
+    }
+
+    $deadline = (Get-Date).AddSeconds($StartupTimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        if ($proc.HasExited) {
+            throw ("TTS: piper server exited with code {0}; see {1}" -f $proc.ExitCode, $TtsErrLog)
+        }
+        if (Test-TtsReady) {
+            Write-Host ("TTS: ready (pid={0}, {1}, voice={2})" -f $proc.Id, $TtsRoot, $PiperVoice)
+            return
+        }
+        Start-Sleep -Milliseconds 400
+    }
+
+    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    throw ("TTS: piper server not healthy on {0} after {1}s" -f $TtsRoot, $StartupTimeoutSec)
+}
+
+function Start-TtsCli {
     $paths = Get-PiperPaths
     $tmpBase = Join-Path ([System.IO.Path]::GetTempPath()) ("bar-tts-check-{0}" -f [guid]::NewGuid().ToString("N"))
     $txt = "$tmpBase.txt"
@@ -331,7 +481,7 @@ function Start-Tts {
         if ($size -le 44) {
             throw ("TTS: piper produced an empty WAV ({0} bytes)" -f $size)
         }
-        Write-Host ("TTS: ready (piper CLI, voice={0}, self-test {1} bytes; no daemon required)" -f $PiperVoice, $size)
+        Write-Host ("TTS: ready (piper CLI, voice={0}, self-test {1} bytes)" -f $PiperVoice, $size)
     } finally {
         $ErrorActionPreference = $oldEap
         if ($null -eq $oldBlas) { Remove-Item Env:OPENBLAS_NUM_THREADS -ErrorAction SilentlyContinue } else { $env:OPENBLAS_NUM_THREADS = $oldBlas }

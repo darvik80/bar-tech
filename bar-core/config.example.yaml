@@ -58,6 +58,10 @@ tts:
     binary_path: "C:/Users/darvik/scoop/apps/python313/current/Scripts/piper.exe"
     model_dir: "D:/Projects/piper/models"
     voice: "ru_RU-ruslan-medium"
+    # Piper's own HTTP server (python -m piper_tts.http_server), started by
+    # scripts/restart-ai.ps1. A warm voice answers in ~0,3 s; an empty value
+    # spawns the CLI per reply, which reloads the model for every answer.
+    base_url: "http://127.0.0.1:5009"
   cloud:
     base_url: "https://api.openai.com/v1"
     api_key_env: OPENAI_API_KEY

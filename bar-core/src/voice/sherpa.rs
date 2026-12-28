@@ -1,9 +1,13 @@
 use super::streaming::SttResult;
+use super::SttEngine;
 use anyhow::{anyhow, Context, Result};
+use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
+use std::sync::Arc;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tracing::warn;
 
 /// One sherpa-onnx online websocket session (16 kHz mono PCM16 in, JSON partials out).
 pub struct SherpaStream {
@@ -25,7 +29,10 @@ impl SherpaStream {
         }
         self.ensure_connected().await?;
         let bytes = pcm16_to_f32_le(pcm_16k_mono);
-        let ws = self.ws.as_mut().ok_or_else(|| anyhow!("sherpa ws closed"))?;
+        let ws = self
+            .ws
+            .as_mut()
+            .ok_or_else(|| anyhow!("sherpa ws closed"))?;
         ws.send(Message::Binary(bytes.into()))
             .await
             .context("sherpa send pcm")?;
@@ -128,16 +135,16 @@ impl SherpaStream {
             let Some(ws) = self.ws.as_mut() else {
                 break;
             };
-            let msg = match tokio::time::timeout(std::time::Duration::from_millis(1), ws.next()).await
-            {
-                Ok(Some(Ok(m))) => m,
-                Ok(Some(Err(e))) => return Err(anyhow!("sherpa read: {e}")),
-                Ok(None) => {
-                    self.ws = None;
-                    break;
-                }
-                Err(_) => break,
-            };
+            let msg =
+                match tokio::time::timeout(std::time::Duration::from_millis(1), ws.next()).await {
+                    Ok(Some(Ok(m))) => m,
+                    Ok(Some(Err(e))) => return Err(anyhow!("sherpa read: {e}")),
+                    Ok(None) => {
+                        self.ws = None;
+                        break;
+                    }
+                    Err(_) => break,
+                };
             if let Message::Text(text) = msg {
                 if let Some(parsed) = parse_partial(&text) {
                     let eof = parsed.is_eof;
@@ -152,6 +159,80 @@ impl SherpaStream {
             }
         }
         Ok(last)
+    }
+}
+
+/// Whisper reads a fixed 30 s window, so a short question costs about five
+/// seconds no matter how little was said; the streaming model answers the same
+/// clip in under a second. A server that is down or slow must not eat the turn,
+/// so the batch engine stays as the fallback.
+pub struct SherpaFinalStt {
+    url: String,
+    fallback: Arc<dyn SttEngine>,
+}
+
+impl SherpaFinalStt {
+    pub fn new(url: impl Into<String>, fallback: Arc<dyn SttEngine>) -> Self {
+        Self {
+            url: url.into(),
+            fallback,
+        }
+    }
+}
+
+const CHUNK_BYTES: usize = 16000 * 2 / 4;
+const ATTEMPT_TIMEOUT_SEC: u64 = 10;
+
+/// Feed the whole utterance, then take the final segment.
+async fn stream_final(url: &str, pcm_16k_mono: &[u8]) -> Result<String> {
+    let mut stream = SherpaStream::new(url);
+    let mut segments: Vec<String> = Vec::new();
+    let mut partial = String::new();
+    for chunk in pcm_16k_mono.chunks(CHUNK_BYTES) {
+        if let Some(r) = stream.push_pcm(chunk).await? {
+            if r.is_final {
+                if !r.text.is_empty() {
+                    segments.push(r.text);
+                }
+            } else {
+                partial = r.text;
+            }
+        }
+    }
+    if let Some(r) = stream.finish().await? {
+        if !r.text.is_empty() {
+            if r.is_final {
+                segments.push(r.text);
+            } else {
+                partial = r.text;
+            }
+        }
+    }
+    if segments.is_empty() {
+        return Ok(partial);
+    }
+    Ok(segments.join(" "))
+}
+
+#[async_trait]
+impl SttEngine for SherpaFinalStt {
+    async fn transcribe(&self, pcm_16k_mono: &[u8]) -> Result<String> {
+        let attempt = tokio::time::timeout(
+            std::time::Duration::from_secs(ATTEMPT_TIMEOUT_SEC),
+            stream_final(&self.url, pcm_16k_mono),
+        )
+        .await;
+        match attempt {
+            Ok(Ok(text)) => Ok(text),
+            Ok(Err(e)) => {
+                warn!(error = %e, url = %self.url, "streaming stt failed — asking whisper");
+                self.fallback.transcribe(pcm_16k_mono).await
+            }
+            Err(_) => {
+                warn!(url = %self.url, "streaming stt silent — asking whisper");
+                self.fallback.transcribe(pcm_16k_mono).await
+            }
+        }
     }
 }
 
@@ -201,4 +282,25 @@ fn pcm16_to_f32_le(pcm: &[u8]) -> Vec<u8> {
         out.extend_from_slice(&s.to_le_bytes());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixed(&'static str);
+
+    #[async_trait]
+    impl SttEngine for Fixed {
+        async fn transcribe(&self, _pcm_16k_mono: &[u8]) -> Result<String> {
+            Ok(self.0.to_string())
+        }
+    }
+
+    /// A recognition server that never answers must not cost the guest the turn.
+    #[tokio::test]
+    async fn a_dead_stream_server_falls_back_to_the_batch_engine() {
+        let stt = SherpaFinalStt::new("ws://127.0.0.1:1", Arc::new(Fixed("здесь я")));
+        assert_eq!(stt.transcribe(&[0u8; 3200]).await.unwrap(), "здесь я");
+    }
 }

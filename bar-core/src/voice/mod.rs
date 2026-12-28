@@ -8,7 +8,9 @@ use crate::config::{SttConfig, TtsConfig, VoiceMode};
 use anyhow::Result;
 use async_trait::async_trait;
 use cloud::{CloudStt, CloudTts};
-use local::{LocalStt, LocalTts};
+use local::{LocalStt, LocalTts, PiperHttpTts};
+use sherpa::SherpaFinalStt;
+use std::sync::Arc;
 use streaming::ChunkedStreamingStt;
 
 pub use sherpa::SherpaStream;
@@ -31,6 +33,22 @@ pub fn build_stt(cfg: &SttConfig) -> Result<Box<dyn SttEngine>> {
     }
 }
 
+/// Full-phase STT. The streaming model that follows the utterance as it arrives
+/// answers in under a second; whisper's fixed 30 s window costs about five for
+/// any clip. With no stream server configured the batch engine is used directly,
+/// and it stays as the fallback inside the wrapper.
+pub fn build_full_stt(cfg: &SttConfig) -> Result<Box<dyn SttEngine>> {
+    let batch = build_stt(cfg)?;
+    let url = cfg.stream_url.trim();
+    if url.is_empty() {
+        return Ok(batch);
+    }
+    Ok(Box::new(SherpaFinalStt::new(
+        url.to_string(),
+        Arc::from(batch),
+    )))
+}
+
 /// Streaming STT from `stt.mode` (chunked Whisper first; more engines later).
 pub fn build_streaming_stt(
     cfg: &SttConfig,
@@ -49,6 +67,11 @@ pub fn build_streaming_stt(
 
 pub fn build_tts(cfg: &TtsConfig) -> Result<Box<dyn TtsEngine>> {
     match cfg.mode {
+        // A server that already holds the voice answers in about a second; the
+        // CLI is only for a machine where no server is running.
+        VoiceMode::Local if !cfg.local.base_url.trim().is_empty() => {
+            Ok(Box::new(PiperHttpTts::new(&cfg.local)?))
+        }
         VoiceMode::Local => Ok(Box::new(LocalTts::new(&cfg.local)?)),
         VoiceMode::Cloud => Ok(Box::new(CloudTts::new(&cfg.cloud)?)),
     }

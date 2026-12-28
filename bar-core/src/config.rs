@@ -324,6 +324,10 @@ pub struct TtsLocalConfig {
     pub binary_path: String,
     pub model_dir: String,
     pub voice: String,
+    /// Piper's HTTP server, e.g. `http://127.0.0.1:5009`. Empty means spawning
+    /// the CLI per reply, which reloads the voice for every answer.
+    #[serde(default)]
+    pub base_url: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -388,8 +392,8 @@ pub struct DbConfig {
 impl AppConfig {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let raw = fs::read_to_string(path)
-            .with_context(|| format!("read config {}", path.display()))?;
+        let raw =
+            fs::read_to_string(path).with_context(|| format!("read config {}", path.display()))?;
         let cfg: AppConfig = serde_yaml::from_str(&raw).context("parse config yaml")?;
         Ok(cfg)
     }

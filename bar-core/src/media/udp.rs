@@ -232,8 +232,7 @@ impl UdpServer {
     /// Close every session of this device and throw the audio away — the device
     /// is offline, so a transcript nobody can hear only burns an LLM turn.
     pub async fn drop_device_sessions(&self, device_id: &str) -> usize {
-        self.close_sessions(None, Some(device_id), usize::MAX)
-            .await
+        self.close_sessions(None, Some(device_id), usize::MAX).await
     }
 
     /// `min_flush_bytes` gates the `SpeechComplete`: buffered audio shorter than
@@ -288,6 +287,13 @@ impl UdpServer {
             .collect()
     }
 
+    /// Is this id still a session the device can be reached on? A transcript
+    /// flushed by `session_closed` answers minutes later, and by then its own id
+    /// is normally gone.
+    pub async fn has_session(&self, udp_session_id: u32) -> bool {
+        self.sessions.lock().await.contains_key(&udp_session_id)
+    }
+
     pub async fn find_udp_session_id(&self, device_id: &str) -> Option<u32> {
         let guard = self.sessions.lock().await;
         guard
@@ -330,9 +336,7 @@ impl UdpServer {
                 .ok_or_else(|| anyhow!("device addr unknown"))?;
             let frames = session.opus.encode_pcm_bytes(pcm)?;
             let start_seq = session.out_seq;
-            session.out_seq = session
-                .out_seq
-                .wrapping_add(frames.len() as u16);
+            session.out_seq = session.out_seq.wrapping_add(frames.len() as u16);
             (addr, session.udp_session_id, start_seq, frames)
         };
 
@@ -724,9 +728,12 @@ mod tests {
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         for (i, frame) in uplink_frames(6).iter().enumerate() {
             let flags = if i == 0 { FLAG_START_OF_SPEECH } else { 0 };
-            sock.send_to(&pack_header(info.udp_session_id, i as u16, flags, frame), addr)
-                .await
-                .unwrap();
+            sock.send_to(
+                &pack_header(info.udp_session_id, i as u16, flags, frame),
+                addr,
+            )
+            .await
+            .unwrap();
         }
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
@@ -735,6 +742,34 @@ mod tests {
         assert!(
             rx.try_recv().is_err(),
             "an offline device must not queue a reply nobody hears"
+        );
+    }
+
+    /// An answer is synthesized after the face has already stopped listening, so
+    /// the reply path has to tell a dead id from the session the device is on now.
+    #[tokio::test]
+    async fn a_reply_only_goes_to_a_session_that_still_exists() {
+        let cfg = AudioConfig {
+            udp_bind: "127.0.0.1".to_string(),
+            udp_port: 0,
+            advertise_ip: "127.0.0.1".to_string(),
+        };
+        let (server, _rx) = UdpServer::bind(cfg, WavRotateConfig::default(), None)
+            .await
+            .unwrap();
+        let asked = server.create_session("esp32-s3-ai").await.unwrap();
+        assert!(server.has_session(asked.udp_session_id).await);
+
+        server.close_session(&asked.session_id).await;
+        assert!(!server.has_session(asked.udp_session_id).await);
+        assert_eq!(server.find_udp_session_id("esp32-s3-ai").await, None);
+
+        // The next wake replaces the take, so the reply can follow it.
+        let live = server.create_session("esp32-s3-ai").await.unwrap();
+        assert!(server.has_session(live.udp_session_id).await);
+        assert_eq!(
+            server.find_udp_session_id("esp32-s3-ai").await,
+            Some(live.udp_session_id)
         );
     }
 
@@ -756,10 +791,16 @@ mod tests {
 
         // A reply only has a destination once the device has sent something.
         let face = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        face.send_to(&pack_header(info.udp_session_id, 0, FLAG_START_OF_SPEECH, &[]), addr)
+        face.send_to(
+            &pack_header(info.udp_session_id, 0, FLAG_START_OF_SPEECH, &[]),
+            addr,
+        )
+        .await
+        .unwrap();
+        server
+            .wait_device_addr(info.udp_session_id, 1000)
             .await
             .unwrap();
-        server.wait_device_addr(info.udp_session_id, 1000).await.unwrap();
 
         const FRAMES: usize = 8;
         let (ttx, mut trx) = mpsc::channel(FRAMES);
@@ -791,9 +832,11 @@ mod tests {
         }
         assert_eq!(times.len(), FRAMES, "arrivals: {times:?}");
 
-        // Cushion first: the pre-roll frames land together, before the drain.
+        // Cushion first: the pre-roll frames land together, before the drain. A
+        // paced pre-roll would put the last one at 2 * 60 ms, so one interval
+        // plus Windows timer slack is the tightest bound that still tells them apart.
         assert!(
-            times[(PREROLL_FRAMES - 1) as usize] < 40,
+            times[(PREROLL_FRAMES - 1) as usize] < DOWNLINK_FRAME_MS + 30,
             "no pre-roll cushion: {times:?}"
         );
         // Then a steady 60 ms with no accumulation across the utterance.
@@ -841,7 +884,10 @@ mod tests {
         let mut s = session("sess_2", 8, 100);
         let f = take_final(&mut s, MIN_AUDIO_BYTES).unwrap();
         emit_final(&tx, &WavRotateConfig::default(), None, f).await;
-        assert!(rx.try_recv().is_err(), "post-EOS tail must not trigger a turn");
+        assert!(
+            rx.try_recv().is_err(),
+            "post-EOS tail must not trigger a turn"
+        );
     }
 
     #[test]

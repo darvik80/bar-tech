@@ -18,9 +18,7 @@ use devices::{DeviceRegistry, MqttDeviceController};
 use dialog::{DeviceController, DialogEngine, PourExecutor};
 use llm::LlmClient;
 use media::{SpeechComplete, SttPcmChunk, UdpServer, WavRotateConfig};
-use mqtt::{
-    device_id_from_topic, product_id_from_topic, MqttEvent, MqttPlugin, SharedMqtt,
-};
+use mqtt::{device_id_from_topic, product_id_from_topic, MqttEvent, MqttPlugin, SharedMqtt};
 use pour::MqttPourExecutor;
 use rag::RagIndex;
 use serde_json::json;
@@ -32,7 +30,7 @@ use std::time::{Duration, Instant};
 use storage::Database;
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
-use voice::{build_stt, build_tts, SherpaStream, SttEngine, TtsEngine};
+use voice::{build_full_stt, build_stt, build_tts, SherpaStream, SttEngine, TtsEngine};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -98,6 +96,18 @@ async fn main() -> Result<()> {
         let pour: Arc<dyn PourExecutor> = Arc::new(MqttPourExecutor::new(mqtt.clone()));
         let devices: Arc<dyn DeviceController> =
             Arc::new(MqttDeviceController::new(mqtt.clone(), registry.clone()));
+        // Fill the table before the first command arrives: discovery inside a turn
+        // is a platform round trip paid from the guest's wait.
+        let warm = devices.clone();
+        tokio::spawn(async move {
+            for attempt in 1..=3 {
+                match warm.list_devices("").await {
+                    Ok(_) => return,
+                    Err(e) => warn!(error = %e, attempt, "device table warm-up failed"),
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        });
         Some(Arc::new(DialogEngine::new(
             db.clone(),
             llm,
@@ -181,7 +191,7 @@ async fn main() -> Result<()> {
             });
         }
         VoicePhase::Full => {
-            let stt: Arc<dyn SttEngine> = Arc::from(build_stt(&cfg.stt)?);
+            let stt: Arc<dyn SttEngine> = Arc::from(build_full_stt(&cfg.stt)?);
             let tts: Arc<dyn TtsEngine> = Arc::from(build_tts(&cfg.tts)?);
             let dialog = dialog
                 .clone()
@@ -209,11 +219,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn handle_mqtt(
-    mqtt: &SharedMqtt,
-    udp: &Arc<UdpServer>,
-    ev: MqttEvent,
-) -> Result<()> {
+async fn handle_mqtt(mqtt: &SharedMqtt, udp: &Arc<UdpServer>, ev: MqttEvent) -> Result<()> {
     let topic = ev.topic;
     let payload = ev.payload;
 
@@ -228,7 +234,10 @@ async fn handle_mqtt(
 
     if topic.ends_with("/status") {
         if let Some(device_id) = device_id_from_topic(&topic) {
-            let online = payload.get("online").and_then(|v| v.as_bool()).unwrap_or(true);
+            let online = payload
+                .get("online")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
             if !online {
                 warn!(%device_id, "device offline — drop sessions");
                 udp.drop_device_sessions(&device_id).await;
@@ -246,10 +255,7 @@ async fn handle_mqtt(
         return Ok(());
     };
 
-    let event_type = payload
-        .get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let event_type = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
 
     match event_type {
         "wake_word" => {
@@ -479,6 +485,32 @@ async fn process_speech_record(
     Ok(())
 }
 
+/// Where to speak the answer: the session the request came in on while it lives,
+/// otherwise whatever session the face moved to, otherwise one core opens itself.
+/// `None` means the device has no session and could not be asked for one.
+async fn reply_target(
+    udp: &Arc<UdpServer>,
+    mqtt: &SharedMqtt,
+    device_id: &str,
+    asked_on: u32,
+) -> Result<Option<u32>> {
+    if udp.has_session(asked_on).await {
+        return Ok(Some(asked_on));
+    }
+    if let Some(live) = udp.find_udp_session_id(device_id).await {
+        info!(%device_id, asked_on, live, "reply follows the face into its current session");
+        return Ok(Some(live));
+    }
+    info!(%device_id, asked_on, "reply session gone — opening a voice message");
+    start_voice_session(mqtt, udp, device_id, VoiceSessionPurpose::Play).await?;
+    Ok(udp.find_udp_session_id(device_id).await)
+}
+
+/// A re-armed session has no peer address until the face answers the RPC.
+const ADDR_WAIT_MS: u64 = 6_000;
+/// Let `ui_state=speaking` reach the face and enter Playback before frame one.
+const PLAYBACK_SETTLE_MS: u64 = 400;
+
 async fn process_speech_full(
     mqtt: &SharedMqtt,
     udp: &Arc<UdpServer>,
@@ -513,7 +545,11 @@ async fn process_speech_full(
         let text = if speech.pcm.len() < min_pcm {
             String::new()
         } else if rms_i16(&speech.pcm) < voice_min_rms {
-            warn!(rms = rms_i16(&speech.pcm), min = voice_min_rms, "audio too quiet");
+            warn!(
+                rms = rms_i16(&speech.pcm),
+                min = voice_min_rms,
+                "audio too quiet"
+            );
             String::new()
         } else {
             match stt.transcribe(&speech.pcm).await {
@@ -532,23 +568,32 @@ async fn process_speech_full(
             dialog.process_utterance(&device_id, &text).await?
         };
 
+        let pcm = tts.synthesize(&reply).await?;
+
+        // Synthesis outlives the take: the face leaves its session as soon as its
+        // own audio is over, so the id this transcript arrived on is usually dead
+        // by the time an answer exists. Speak on a session the device still has.
+        let Some(target) = reply_target(udp, mqtt, &device_id, udp_session_id).await? else {
+            info!(%device_id, "reply dropped — no session to speak on");
+            return Ok(());
+        };
+        // A re-armed session only learns the peer address when the face answers
+        // the RPC, and the frames are useless without it.
+        if let Err(e) = udp.wait_device_addr(target, ADDR_WAIT_MS).await {
+            warn!(%device_id, error = %e, "reply dropped — device never opened the socket");
+            return Ok(());
+        }
+
         mqtt.publish_attributes(
             &device_id,
             json!({"ui_state": "speaking", "ui_text": reply}),
         )
         .await?;
+        // Entering Playback drains the queue, so frames sent before the attribute
+        // lands would be thrown away.
+        tokio::time::sleep(Duration::from_millis(PLAYBACK_SETTLE_MS)).await;
 
-        let pcm = tts.synthesize(&reply).await?;
-        match udp.send_pcm_response(udp_session_id, &pcm).await {
-            Ok(()) => {}
-            // A flushed utterance arrives with its session already closed by the
-            // face, so the transcript belongs to history but nobody is listening.
-            Err(e) if e.to_string().contains("session not found") => {
-                info!(%device_id, "reply dropped — device already left the session");
-                return Ok(());
-            }
-            Err(e) => return Err(e),
-        }
+        udp.send_pcm_response(target, &pcm).await?;
 
         mqtt.publish_attributes(&device_id, json!({"ui_state": "idle", "ui_text": ""}))
             .await?;
