@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-29 — SDK components from the repository root
+
+### Changed
+
+- `bar-face` pins the Cogitor IoT SDK managed components to `v0.1.1`, where the `cogitor-*` ESP-IDF components moved from `ports/esp32/components/` to the repository root `components/`. Only the `path:` entries in `main/idf_component.yml` changed; both board profiles build from the tag, with `ai` unchanged at `0x25D130` and `gc9a01` within 224 bytes of its `v0.1.0` image (`0x1BDD20`).
+
+### Why
+
+The SDK keeps one component layout for both ways of consuming it — `EXTRA_COMPONENT_DIRS` against a local checkout and `git:` + `path:` through the component manager — so the port directory no longer hides the IDF port's components, and the pin resolves the same tree the SDK examples build.
+
 ## 2026-12-29 — app-owned state, pinned SDK v0.1.0
 
 ### Changed

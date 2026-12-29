@@ -22,7 +22,7 @@ idf.py build flash monitor
 
 The Cogitor IoT SDK components are pulled from GitHub by the ESP-IDF component manager:
 `main/idf_component.yml` declares each `cogitor-*` module with `git:` +
-`path: ports/esp32/components/cogitor-<name>`, and the component manager resolves the
+`path: components/cogitor-<name>` + a pinned tag, and the component manager resolves the
 remaining transitive modules (coap, http, motor) from the same repository. No sibling
 `cogitor-iot-sdk` checkout and no `EXTRA_COMPONENT_DIRS` are needed.
 
