@@ -31,12 +31,6 @@ constexpr int kBgB = 17;
 
 } // namespace
 
-FaceDisplay& faceDisplay() noexcept
-{
-    static FaceDisplay instance;
-    return instance;
-}
-
 bool FaceDisplay::begin() noexcept
 {
     LockGuard guard(lock_);

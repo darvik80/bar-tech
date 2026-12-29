@@ -172,13 +172,10 @@ menu "Bar-face app"
             int "MQTT broker port"
             default 8883
             range 1 65535
-
-        config BAR_FACE_IOT_TLS
-            bool "Use TLS for the broker"
-            default y
             help
-                Verified against the roots embedded from main/certs/cogitor_ca.pem,
-                plus main/certs/local_ca.pem when that untracked file exists. Both
+                The broker is always reached over TLS, verified against the roots
+                embedded from main/certs/cogitor_ca.pem, plus
+                main/certs/local_ca.pem when that untracked file exists. Both
                 Cogitor brokers are issued by a private CA, so the esp-idf bundle
                 (CONFIG_MBEDTLS_CERTIFICATE_BUNDLE) is not used here.
 
@@ -214,19 +211,6 @@ menu "Bar-face app"
                 Provisioned per device by the platform and shown once at creation.
                 Set it in the untracked sdkconfig.defaults.local, never in a
                 committed defaults file. Empty keeps the session down.
-
-        choice BAR_FACE_IOT_TOPIC_STYLE
-            prompt "Topic style"
-            default BAR_FACE_IOT_TOPIC_SHORT
-            help
-                Cogitor IoT v1 topic layout. Short matches the current platform.
-
-            config BAR_FACE_IOT_TOPIC_SHORT
-                bool "Short (/v1/...)"
-
-            config BAR_FACE_IOT_TOPIC_FULL
-                bool "Full (/products/.../devices/...)"
-        endchoice
 
     endmenu
 

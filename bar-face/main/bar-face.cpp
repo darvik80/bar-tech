@@ -7,7 +7,7 @@
 
 #include "cogitor/app/iot_service.hpp"
 #include "cogitor/app/metrics_service.hpp"
-#include "cogitor/app/service_manager.hpp"
+#include "cogitor/app/service.hpp"
 #include "cogitor/core/function_ref.hpp"
 #include "cogitor/core/json.hpp"
 #include "cogitor/core/loop.hpp"
@@ -48,19 +48,16 @@
 
 namespace hal = cogitor::hal;
 
-#if CONFIG_BAR_FACE_IOT_TLS
 extern "C" {
 // EMBED_TXTFILES "certs/cogitor_ca.pem" -> PEM in rodata with a trailing NUL.
 extern const uint8_t cogitor_ca_pem_start[] asm("_binary_cogitor_ca_pem_start");
 extern const uint8_t cogitor_ca_pem_end[] asm("_binary_cogitor_ca_pem_end");
 }
-#endif
 
 namespace {
 
 constexpr char TAG[] = "main";
 
-#if CONFIG_BAR_FACE_IOT_TLS
 /// The embedded bundle keeps the assembler's trailing NUL; strip it so the length
 /// matches the certificate text.
 std::string_view caPem() noexcept
@@ -69,19 +66,11 @@ std::string_view caPem() noexcept
     const size_t used = (len > 0 && cogitor_ca_pem_start[len - 1] == '\0') ? len - 1 : len;
     return std::string_view(reinterpret_cast<const char*>(cogitor_ca_pem_start), used);
 }
-#endif
 
 #if defined(CONFIG_BAR_FACE_PROFILE_CAT)
 constexpr const char* kFacePrefix = "cat";
 #else
 constexpr const char* kFacePrefix = "barmen";
-#endif
-
-constexpr cogitor::iot::TopicStyle kTopicStyle =
-#if defined(CONFIG_BAR_FACE_IOT_TOPIC_SHORT)
-    cogitor::iot::TopicStyle::Short;
-#else
-    cogitor::iot::TopicStyle::Full;
 #endif
 
 constexpr cogitor::iot::DeviceConfig kDeviceConfig{
@@ -90,17 +79,9 @@ constexpr cogitor::iot::DeviceConfig kDeviceConfig{
     .product_id = CONFIG_BAR_FACE_IOT_PRODUCT_ID,
     .device_id = CONFIG_BAR_FACE_IOT_DEVICE_ID,
     .access_token = CONFIG_BAR_FACE_IOT_ACCESS_TOKEN,
-    .style = kTopicStyle,
+    .style = cogitor::iot::TopicStyle::Short,
     .keep_alive_s = CONFIG_BAR_FACE_IOT_KEEPALIVE_S,
 };
-
-hal::esp32::WifiSta* g_wifi = nullptr;
-bar::BootGuard* g_boot = nullptr;
-
-bool net_up() noexcept
-{
-    return g_wifi != nullptr && g_wifi->link_up();
-}
 
 /// Wall clock before NTP is the boot clock; IotService corrects it with the
 /// platform's NTP reply, so only the offset has to start somewhere sane.
@@ -109,197 +90,267 @@ int64_t boot_epoch_ms() noexcept
     return static_cast<int64_t>(hal::uptime_s()) * 1000;
 }
 
-// ── device RPC ──────────────────────────────────────────────────────────
-
-int onEcho(std::string_view params_json, cogitor::JsonWriter& resp) noexcept
-{
-    char scratch[64] = {};
-    std::string_view text;
-    const cogitor::JsonReader reader{params_json};
-    std::string_view raw;
-    if (reader.find("text", raw) &&
-        cogitor::JsonReader::as_string(raw, std::span<char>(scratch), text)) {
-        (void)resp.begin_object();
-        (void)resp.key("text");
-        (void)resp.string(text);
-        (void)resp.end_object();
+/// Starts app-owned services in registration order and stops the successful
+/// prefix again if bring-up fails. Replaces the SDK ServiceManager removed in
+/// v0.1.0, without pulling a generic manager into the component boundary.
+class ServiceChain final {
+public:
+    bool add(cogitor::app::Service& svc) noexcept
+    {
+        if (count_ == kMax) {
+            ESP_LOGE(TAG, "service chain full: %s", svc.name());
+            return false;
+        }
+        if (!svc.init()) {
+            ESP_LOGE(TAG, "init failed: %s", svc.name());
+            return false;
+        }
+        if (!svc.start()) {
+            ESP_LOGE(TAG, "start failed: %s", svc.name());
+            svc.stop();
+            return false;
+        }
+        items_[count_++] = &svc;
+        return true;
     }
-    return 0;
-}
 
-int onReboot(std::string_view, cogitor::JsonWriter& resp) noexcept
-{
-    (void)resp.begin_object();
-    (void)resp.key("reboot_in_ms");
-    (void)resp.i64(300);
-    (void)resp.end_object();
-    hal::reboot(300);
-    return 0;
-}
-
-/// Roll the OTA slot back and reboot into the previous image.
-int onOtaRollback(std::string_view, cogitor::JsonWriter& resp) noexcept
-{
-    const bool armed = g_boot != nullptr && g_boot->pending();
-    (void)resp.begin_object();
-    (void)resp.key("rollback_armed");
-    (void)resp.boolean(armed);
-    (void)resp.end_object();
-    if (armed) {
-        (void)esp_ota_mark_app_invalid_rollback_and_reboot();
+    void rollback() noexcept
+    {
+        while (count_ > 0) {
+            items_[--count_]->stop();
+        }
     }
-    return armed ? 0 : 503;
-}
 
-#if defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
-bar::audio::AudioBusService* g_audioBus = nullptr;
+    size_t size() const noexcept { return count_; }
 
-/// Shared by the VOL+/VOL- keys and the two RPCs: step the DAC, then paint.
-int stepVolume(int delta, cogitor::JsonWriter& resp) noexcept
+private:
+    static constexpr size_t kMax = 12;
+    cogitor::app::Service* items_[kMax]{};
+    size_t count_ = 0;
+};
+
+bool showFaceOn(bar::display::FaceDisplay& face, const char* state)
 {
-    if (g_audioBus == nullptr) {
-        return 503;
-    }
-    if (!g_audioBus->adjustDacVolume(delta)) {
-        return 503;
-    }
-    bar::showVolumeUi(g_audioBus->dacVolume());
-    (void)resp.begin_object();
-    (void)resp.key("volume");
-    (void)resp.i64(g_audioBus->dacVolume());
-    return resp.end_object() ? 0 : 500;
-}
-
-int onVolUp(std::string_view, cogitor::JsonWriter& resp) noexcept
-{
-    return stepVolume(bar::kVolStep, resp);
-}
-
-int onVolDown(std::string_view, cogitor::JsonWriter& resp) noexcept
-{
-    return stepVolume(-bar::kVolStep, resp);
-}
-#endif
-
-// ── faces ───────────────────────────────────────────────────────────────
-
-bar::display::FaceDisplay* g_face = nullptr;
-
-bool showFace(const char* state)
-{
-    if (g_face == nullptr) {
-        return false;
-    }
     char name[40];
     std::snprintf(name, sizeof(name), "%s-%s", kFacePrefix, state);
-    if (!g_face->showAsset(name)) {
+    if (!face.showAsset(name)) {
         ESP_LOGW(TAG, "face not on screen: %s", name);
         return false;
     }
     return true;
 }
 
-/// Panel self-test, one step per call. The first two steps go straight through the
-/// SDK port, the next one through the app framebuffer: a colour that shows only in
-/// the first pair puts the fault in the face pipeline, one that shows in none of
-/// them puts it in the port. Steps after that test the backlight line and put the
-/// face back.
-int onDisplayTest(std::string_view, cogitor::JsonWriter& resp) noexcept
-{
-    if (g_face == nullptr || !g_face->ready()) {
-        return 503;
-    }
-    static size_t step = 0;
-    constexpr size_t kStepCount = 6;
-
-    const char* painted = "face";
-    bool drawn = false;
-    switch (step) {
-        case 0:
-            painted = "port-red";
-            drawn = g_face->fillDirect(0xF800);
-            break;
-        case 1:
-            painted = "port-green";
-            drawn = g_face->fillDirect(0x07E0);
-            break;
-        case 2:
-            painted = "fb-blue";
-            drawn = g_face->fillColour(0x001F);
-            break;
-        case 3:
-            painted = "backlight-off";
-            drawn = g_face->setBacklight(false);
-            break;
-        case 4:
-            painted = "backlight-on";
-            drawn = g_face->setBacklight(true);
-            break;
-        default:
-            drawn = g_face->repaint();
-            break;
-    }
-    step = (step + 1) % kStepCount;
-
-    (void)resp.begin_object();
-    (void)resp.key("painted");
-    (void)resp.string(painted);
-    (void)resp.key("blit_ok");
-    (void)resp.boolean(drawn);
-    (void)resp.end_object();
-    return drawn ? 0 : 500;
-}
-
-/// Reaching the loop with a drawn face means the image boots and runs.
-void confirmBoot() noexcept
-{
-    if (g_face != nullptr && g_face->ready() && g_boot != nullptr) {
-        g_boot->confirm();
-    } else {
-        ESP_LOGW(TAG, "display not ready, firmware stays unconfirmed");
-    }
-}
-
 #if !CONFIG_BAR_FACE_ENABLE_VOICE
 constexpr const char* kFaceStates[] = {"idle", "listen", "thinking", "speaking"};
 constexpr size_t kFaceStateCount = std::size(kFaceStates);
-size_t g_faceIdx = 0;
-
-/// Voice off: rotate the faces silently, and never fight the volume HUD.
-void slideshowTick() noexcept
-{
-#if defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
-    if (bar::volumeUiBlocking()) {
-        return;
-    }
-    if (bar::volumeUiTakeRestore()) {
-        showFace(kFaceStates[g_faceIdx]);
-        return;
-    }
-#endif
-    g_faceIdx = (g_faceIdx + 1) % kFaceStateCount;
-    showFace(kFaceStates[g_faceIdx]);
-}
 #endif
 
-void playBootSpeak()
-{
+class BarFaceApp final {
+public:
+    BarFaceApp(bar::BootGuard& boot, bar::display::FaceDisplay& face
 #if defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
-    if (g_audioBus != nullptr && !playProfileSpeakOnBus(g_audioBus)) {
-        ESP_LOGW(TAG, "boot speak failed");
+               ,
+               bar::audio::AudioBusService& audioBus, bar::VolumeKeys& keys
+#endif
+               ) noexcept
+        : boot_(boot), face_(face)
+#if defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
+        , audioBus_(audioBus), keys_(keys)
+#endif
+    {}
+
+    void registerRpcs(cogitor::iot::Session& session) noexcept
+    {
+        // Device methods the platform can call. "rpc-list" is served by Session itself.
+        (void)session.register_rpc("echo", cogitor::bind<&BarFaceApp::onEcho>(this));
+        (void)session.register_rpc("reboot", cogitor::bind<&BarFaceApp::onReboot>(this));
+        (void)session.register_rpc("restart", cogitor::bind<&BarFaceApp::onReboot>(this));
+        (void)session.register_rpc("ota_rollback",
+                                   cogitor::bind<&BarFaceApp::onOtaRollback>(this));
+        (void)session.register_rpc("display_test",
+                                   cogitor::bind<&BarFaceApp::onDisplayTest>(this));
+#if defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
+        (void)session.register_rpc("vol+", cogitor::bind<&BarFaceApp::onVolUp>(this));
+        (void)session.register_rpc("vol-", cogitor::bind<&BarFaceApp::onVolDown>(this));
+#endif
     }
+
+    /// Reaching the loop with a drawn face means the image boots and runs.
+    void confirmBoot() noexcept
+    {
+        if (face_.ready()) {
+            boot_.confirm();
+        } else {
+            ESP_LOGW(TAG, "display not ready, firmware stays unconfirmed");
+        }
+    }
+
+    void playBootSpeak()
+    {
+#if defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
+        if (!playProfileSpeakOnBus(&audioBus_)) {
+            ESP_LOGW(TAG, "boot speak failed");
+        }
 #elif defined(CONFIG_BAR_FACE_BOARD_GC9A01)
-    static PwmSpeaker spk;
-    if (!spk.init(13)) {
-        ESP_LOGW(TAG, "PWM speaker init failed - boot speak skipped");
-        return;
+        PwmSpeaker spk;
+        if (!spk.init(13)) {
+            ESP_LOGW(TAG, "PWM speaker init failed - boot speak skipped");
+            return;
+        }
+        if (!spk.playProfileSpeak()) {
+            ESP_LOGW(TAG, "boot speak failed");
+        }
+#endif
+        ESP_LOGI(TAG, "boot speak done (profile=%s)", kFacePrefix);
     }
-    if (!spk.playProfileSpeak()) {
-        ESP_LOGW(TAG, "boot speak failed");
+
+#if !CONFIG_BAR_FACE_ENABLE_VOICE
+    /// Voice off: rotate the faces silently, and never fight the volume HUD.
+    void slideshowTick() noexcept
+    {
+#if defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
+        if (keys_.overlayBlocking()) {
+            return;
+        }
+        if (keys_.takeOverlayRestore()) {
+            (void)showFaceOn(face_, kFaceStates[faceIdx_]);
+            return;
+        }
+#endif
+        faceIdx_ = (faceIdx_ + 1) % kFaceStateCount;
+        (void)showFaceOn(face_, kFaceStates[faceIdx_]);
     }
 #endif
-    ESP_LOGI(TAG, "boot speak done (profile=%s)", kFacePrefix);
-}
+
+private:
+    // ── device RPC ──────────────────────────────────────────────────────
+
+    int onEcho(std::string_view params_json, cogitor::JsonWriter& resp) noexcept
+    {
+        char scratch[64] = {};
+        std::string_view text;
+        const cogitor::JsonReader reader{params_json};
+        std::string_view raw;
+        if (reader.find("text", raw) &&
+            cogitor::JsonReader::as_string(raw, std::span<char>(scratch), text)) {
+            (void)resp.begin_object();
+            (void)resp.key("text");
+            (void)resp.string(text);
+            (void)resp.end_object();
+        }
+        return 0;
+    }
+
+    int onReboot(std::string_view, cogitor::JsonWriter& resp) noexcept
+    {
+        (void)resp.begin_object();
+        (void)resp.key("reboot_in_ms");
+        (void)resp.i64(300);
+        (void)resp.end_object();
+        hal::reboot(300);
+        return 0;
+    }
+
+    /// Roll the OTA slot back and reboot into the previous image.
+    int onOtaRollback(std::string_view, cogitor::JsonWriter& resp) noexcept
+    {
+        const bool armed = boot_.pending();
+        (void)resp.begin_object();
+        (void)resp.key("rollback_armed");
+        (void)resp.boolean(armed);
+        (void)resp.end_object();
+        if (armed) {
+            (void)esp_ota_mark_app_invalid_rollback_and_reboot();
+        }
+        return armed ? 0 : 503;
+    }
+
+#if defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
+    /// Shared by the VOL+/VOL- keys and the two RPCs: step the DAC, then paint.
+    int stepVolume(int delta, cogitor::JsonWriter& resp) noexcept
+    {
+        if (!audioBus_.adjustDacVolume(delta)) {
+            return 503;
+        }
+        keys_.showOverlay(audioBus_.dacVolume());
+        (void)resp.begin_object();
+        (void)resp.key("volume");
+        (void)resp.i64(audioBus_.dacVolume());
+        return resp.end_object() ? 0 : 500;
+    }
+
+    int onVolUp(std::string_view, cogitor::JsonWriter& resp) noexcept
+    {
+        return stepVolume(bar::kVolStep, resp);
+    }
+
+    int onVolDown(std::string_view, cogitor::JsonWriter& resp) noexcept
+    {
+        return stepVolume(-bar::kVolStep, resp);
+    }
+#endif
+
+    /// Panel self-test, one step per call. The first two steps go straight through the
+    /// SDK port, the next one through the app framebuffer: a colour that shows only in
+    /// the first pair puts the fault in the face pipeline, one that shows in none of
+    /// them puts it in the port. Steps after that test the backlight line and put the
+    /// face back.
+    int onDisplayTest(std::string_view, cogitor::JsonWriter& resp) noexcept
+    {
+        if (!face_.ready()) {
+            return 503;
+        }
+        constexpr size_t kStepCount = 6;
+
+        const char* painted = "face";
+        bool drawn = false;
+        switch (displayTestStep_) {
+            case 0:
+                painted = "port-red";
+                drawn = face_.fillDirect(0xF800);
+                break;
+            case 1:
+                painted = "port-green";
+                drawn = face_.fillDirect(0x07E0);
+                break;
+            case 2:
+                painted = "fb-blue";
+                drawn = face_.fillColour(0x001F);
+                break;
+            case 3:
+                painted = "backlight-off";
+                drawn = face_.setBacklight(false);
+                break;
+            case 4:
+                painted = "backlight-on";
+                drawn = face_.setBacklight(true);
+                break;
+            default:
+                drawn = face_.repaint();
+                break;
+        }
+        displayTestStep_ = (displayTestStep_ + 1) % kStepCount;
+
+        (void)resp.begin_object();
+        (void)resp.key("painted");
+        (void)resp.string(painted);
+        (void)resp.key("blit_ok");
+        (void)resp.boolean(drawn);
+        (void)resp.end_object();
+        return drawn ? 0 : 500;
+    }
+
+    bar::BootGuard& boot_;
+    bar::display::FaceDisplay& face_;
+#if defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
+    bar::audio::AudioBusService& audioBus_;
+    bar::VolumeKeys& keys_;
+#endif
+#if !CONFIG_BAR_FACE_ENABLE_VOICE
+    size_t faceIdx_ = 0;
+#endif
+    size_t displayTestStep_ = 0;
+};
 
 } // namespace
 
@@ -328,11 +379,9 @@ extern "C" void app_main(void)
     }
     static hal::esp32::NvsStorage bootStore("barface");
     static bar::BootGuard bootGuard(bootStore);
-    g_boot = &bootGuard;
 
     static hal::esp32::WifiSta wifi(CONFIG_BAR_FACE_WIFI_SSID,
                                     CONFIG_BAR_FACE_WIFI_PASSWORD);
-    g_wifi = &wifi;
     if (wifi.start() != Status::Ok) {
         ESP_LOGE(TAG, "WiFi start failed");
         return;
@@ -341,7 +390,6 @@ extern "C" void app_main(void)
         ESP_LOGW(TAG, "WiFi is not up yet, the session will keep retrying");
     }
 
-#if CONFIG_BAR_FACE_IOT_TLS
     static hal::esp32::TlsStream tls;
     hal::TlsConfig tls_cfg{};
     tls_cfg.auth = hal::TlsConfig::Auth::Ca;
@@ -355,10 +403,6 @@ extern "C" void app_main(void)
         return;
     }
     hal::Stream& brokerStream = tls;
-#else
-    static hal::esp32::TcpStream plain;
-    hal::Stream& brokerStream = plain;
-#endif
 
     static Loop loop(hal::loop_hooks());
     static bar::LinkWatcher link(loop, wifi);
@@ -369,7 +413,6 @@ extern "C" void app_main(void)
     static COGITOR_PSRAM_BSS iot::Session session(transport, kDeviceConfig, sessionStore);
 
     app::IotServiceOptions iot_opts{};
-    iot_opts.net_up = &net_up;
     iot_opts.epoch_clock = &boot_epoch_ms;
     iot_opts.ntp_enabled = true;
     iot_opts.fw_version = esp_app_get_description()->version;
@@ -390,33 +433,37 @@ extern "C" void app_main(void)
     ESP_LOGI(TAG, "panel probe done=%d", static_cast<int>(probed));
 #endif
 
-    g_face = &bar::display::faceDisplay();
-    if (!g_face->begin()) {
+    static bar::display::FaceDisplay face;
+    if (!face.begin()) {
         ESP_LOGE(TAG, "panel init failed");
     } else {
-        showFace("idle");
+        (void)showFaceOn(face, "idle");
     }
 
 #if defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
     static bar::audio::AudioBusService audioBus;
-    g_audioBus = &audioBus;
-    static bar::VolumeKeys keys(loop, audioBus, *g_face);
+    static bar::VolumeKeys keys(loop, audioBus, face);
 #endif
 #if CONFIG_BAR_FACE_ENABLE_VOICE && defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
     static bar::audio::VoiceDetectionService voice(loop, audioBus);
-    static bar::audio::SessionManagerService sessionMgr(loop, session, voice, audioBus,
-                                                        *g_face);
-#else
-    static bar::audio::VoiceDetectionService* voicePtr = nullptr;
+    static bar::audio::SessionManagerService sessionMgr(loop, session, voice, audioBus, face);
 #endif
     static bar::MonitorService monitor(
         loop, iot_svc,
 #if CONFIG_BAR_FACE_ENABLE_VOICE && defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
         &voice
 #else
-        voicePtr
+        nullptr
 #endif
     );
+
+    BarFaceApp app(bootGuard, face
+#if defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
+                   ,
+                   audioBus, keys
+#endif
+    );
+    app.registerRpcs(session);
 
     if (std::strlen(CONFIG_BAR_FACE_IOT_ACCESS_TOKEN) == 0) {
         ESP_LOGW(TAG, "no access token - the platform session stays down");
@@ -429,52 +476,50 @@ extern "C" void app_main(void)
     (void)metrics_svc.add_source(heap);
     (void)metrics_svc.add_source(wifi);
 
-    // Device methods the platform can call. "rpc-list" is served by Session itself.
-    (void)session.register_rpc("echo", cogitor::fn<&onEcho>());
-    (void)session.register_rpc("reboot", cogitor::fn<&onReboot>());
-    (void)session.register_rpc("restart", cogitor::fn<&onReboot>());
-    (void)session.register_rpc("ota_rollback", cogitor::fn<&onOtaRollback>());
-    (void)session.register_rpc("display_test", cogitor::fn<&onDisplayTest>());
-#if defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
-    (void)session.register_rpc("vol+", cogitor::fn<&onVolUp>());
-    (void)session.register_rpc("vol-", cogitor::fn<&onVolDown>());
-#endif
+    // Order is the dependency order: start each service, then continue with the
+    // next one. SessionManager registers its RPC methods before IotService
+    // connects, so a method is never missing.
+    ServiceChain services;
+    bool services_ok = true;
+    auto addService = [&services, &services_ok](cogitor::app::Service& svc) {
+        if (services_ok) {
+            services_ok = services.add(svc);
+        }
+    };
 
-    // Order is the dependency order: bring_up runs init+start per slot and rolls
-    // back everything already up on the first failure. SessionManager registers
-    // its RPC methods before IotService connects, so a method is never missing.
-    app::ServiceManager services;
-    (void)services.add(bootGuard);
-    (void)services.add(link, 1u << 0);
+    addService(bootGuard);
+    addService(link);
 #if defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
-    (void)services.add(audioBus, 1u << 0);
-    (void)services.add(keys, 1u << 2);
+    addService(audioBus);
+    addService(keys);
 #endif
 #if CONFIG_BAR_FACE_ENABLE_VOICE && defined(CONFIG_BAR_FACE_BOARD_AI_ASSISTANT)
-    (void)services.add(voice, (1u << 1) | (1u << 2));
-    (void)services.add(sessionMgr, (1u << 2) | (1u << 4));
+    addService(voice);
+    addService(sessionMgr);
 #endif
-    const uint8_t iotSlot = services.count();
-    (void)services.add(iot_svc, 1u << 1);
-    (void)services.add(metrics_svc, 1u << iotSlot);
-    (void)services.add(monitor, (1u << iotSlot) | (1u << 1));
+    addService(iot_svc);
+    addService(metrics_svc);
+    addService(monitor);
 
-    if (!services.bring_up()) {
+    const size_t serviceCount = services.size();
+    if (!services_ok) {
+        services.rollback();
         ESP_LOGE(TAG, "service bring-up failed, continuing offline");
     }
 
-    loop.add_timer(CONFIG_BAR_FACE_HEALTHY_TIMEOUT_MS / 4, false, cogitor::fn<&confirmBoot>());
+    loop.add_timer(CONFIG_BAR_FACE_HEALTHY_TIMEOUT_MS / 4, false,
+                   cogitor::bind<&BarFaceApp::confirmBoot>(&app));
 
-    playBootSpeak();
+    app.playBootSpeak();
 
-    ESP_LOGI(TAG, "services=%u free_heap=%u", static_cast<unsigned>(services.count()),
+    ESP_LOGI(TAG, "services=%u free_heap=%u", static_cast<unsigned>(serviceCount),
              static_cast<unsigned>(esp_get_free_heap_size()));
 
 #if CONFIG_BAR_FACE_ENABLE_VOICE
     ESP_LOGI(TAG, "voice on - SessionManager drives face + UDP Opus");
 #else
     ESP_LOGI(TAG, "voice off - slideshow, profile=%s", kFacePrefix);
-    loop.add_timer(5000, true, cogitor::fn<&slideshowTick>());
+    loop.add_timer(5000, true, cogitor::bind<&BarFaceApp::slideshowTick>(&app));
 #endif
 
     loop.run();

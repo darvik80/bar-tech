@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-29 — app-owned state, pinned SDK v0.1.0
+
+### Changed
+
+- `bar-face` now pins the Cogitor IoT SDK managed components to `v0.1.0` instead of `master`, and replaces the removed `ServiceManager` with an app-local service chain that starts services in dependency order and rolls back the successful prefix on failure.
+- Device state is no longer carried by file-scope globals: `BarFaceApp` owns the boot guard, display and volume services, `VolumeKeys` owns its overlay state, `AudioBusService` owns the ES8311 device handle, and the face display is injected instead of reached through a process-wide singleton.
+- The broker connection always uses TLS with the pinned Cogitor CA, and Cogitor topics always use the short `/v1/...` layout; the obsolete `BAR_FACE_IOT_TLS` and `BAR_FACE_IOT_TOPIC_STYLE` options were removed.
+
 ## 2026-12-29 — managed SDK components
 
 ### Changed

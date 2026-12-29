@@ -5,28 +5,28 @@ dependencies:
   cogitor-core:
     git: https://github.com/darvik80/cogitor-iot-sdk.git
     path: ports/esp32/components/cogitor-core
-    version: master
+    version: v0.1.0
   cogitor-esp32:
     git: https://github.com/darvik80/cogitor-iot-sdk.git
     path: ports/esp32/components/cogitor-esp32
-    version: master
+    version: v0.1.0
   cogitor-mqtt:
     git: https://github.com/darvik80/cogitor-iot-sdk.git
     path: ports/esp32/components/cogitor-mqtt
-    version: master
+    version: v0.1.0
   cogitor-iot:
     git: https://github.com/darvik80/cogitor-iot-sdk.git
     path: ports/esp32/components/cogitor-iot
-    version: master
+    version: v0.1.0
   cogitor-app:
     git: https://github.com/darvik80/cogitor-iot-sdk.git
     path: ports/esp32/components/cogitor-app
-    version: master
+    version: v0.1.0
   cogitor-display:
     git: https://github.com/darvik80/cogitor-iot-sdk.git
     path: ports/esp32/components/cogitor-display
-    version: master
+    version: v0.1.0
   cogitor-ota:
     git: https://github.com/darvik80/cogitor-iot-sdk.git
     path: ports/esp32/components/cogitor-ota
-    version: master
+    version: v0.1.0

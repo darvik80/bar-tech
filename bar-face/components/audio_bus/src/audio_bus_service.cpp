@@ -136,15 +136,17 @@ bool AudioBusService::initCodec() {
     }
     i2cBus_ = static_cast<void*>(bus);
 
-    ret = es8311_init(bus, kCodecAddr, kSampleRate);
+    i2c_master_dev_handle_t codecDev = nullptr;
+    ret = es8311_init(bus, &codecDev, kCodecAddr, kSampleRate);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "ES8311 init failed: %s", esp_err_to_name(ret));
         return false;
     }
+    i2cDev_ = static_cast<void*>(codecDev);
 
     // Mic PGA gain and DAC output volume
-    ret = es8311_set_mic_gain(kMicGainDb);
-    ret |= es8311_set_dac_volume(kDacVolume);
+    ret = es8311_set_mic_gain(codecDev, kMicGainDb);
+    ret |= es8311_set_dac_volume(codecDev, kDacVolume);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "codec gain/volume setup failed");
         return false;
@@ -160,7 +162,7 @@ bool AudioBusService::setDacVolume(uint8_t reg) {
     if (!isReady()) {
         return false;
     }
-    if (es8311_set_dac_volume(reg) != ESP_OK) {
+    if (es8311_set_dac_volume(static_cast<i2c_master_dev_handle_t>(i2cDev_), reg) != ESP_OK) {
         return false;
     }
     dacVolume_ = reg;
@@ -183,8 +185,8 @@ bool AudioBusService::adjustDacVolume(int delta) {
 bool AudioBusService::init() noexcept {
     ESP_LOGI(TAG, "audio bus starting...");
 
-    // A dead codec must not take the platform session down: bring_up() aborts the
-    // chain on false, so the bus reports "not ready" and the app runs without it.
+    // A dead codec must not take the platform session down: init() reports the bus
+    // as usable, while isReady() gates audio operations and the app keeps running.
     if (!initDuplexI2s()) {
         ESP_LOGE(TAG, "duplex I2S init failed - audio off");
         return true;
@@ -211,7 +213,7 @@ bool AudioBusService::init() noexcept {
 
 void AudioBusService::stop() noexcept {
     // Mute DAC and disable amplifier
-    es8311_set_dac_mute(true);
+    es8311_set_dac_mute(static_cast<i2c_master_dev_handle_t>(i2cDev_), true);
     if (kAmpEn >= 0) {
         gpio_set_level(static_cast<gpio_num_t>(kAmpEn), 0);
     }

@@ -1,6 +1,5 @@
 #include "volume_buttons.hpp"
 
-#include <atomic>
 #include <cstdio>
 #include <cstring>
 
@@ -17,9 +16,6 @@ namespace bar {
 namespace {
 
 constexpr char TAG[] = "vol.btn";
-
-std::atomic<uint32_t> g_overlayUntil{0};
-std::atomic<bool> g_needRestore{false};
 
 /// Wrap-safe compare against the Loop's 32-bit monotonic clock.
 bool overlayLive(uint32_t until) noexcept
@@ -274,31 +270,33 @@ void paintVolumeStrip(display::FaceDisplay& disp, int pct) noexcept
 
 } // namespace
 
-void showVolumeUi(uint8_t dacVolume) noexcept
-{
-    paintVolumeStrip(display::faceDisplay(), (static_cast<int>(dacVolume) * 100 + 127) / 255);
-    uint32_t until = cogitor::hal::now_ms() + kOverlayMs;
-    if (until == 0) {
-        until = 1; // 0 is the "no overlay" sentinel
-    }
-    g_overlayUntil.store(until);
-    g_needRestore.store(false);
-}
-
-bool volumeUiBlocking() noexcept
-{
-    return overlayLive(g_overlayUntil.load());
-}
-
-bool volumeUiTakeRestore() noexcept
-{
-    return g_needRestore.exchange(false);
-}
-
 VolumeKeys::VolumeKeys(cogitor::Loop& loop, audio::AudioBusService& bus,
                        display::FaceDisplay& face) noexcept
     : loop_(loop), bus_(bus), face_(face)
 {}
+
+void VolumeKeys::showOverlay(uint8_t dacVolume) noexcept
+{
+    paintVolumeStrip(face_, (static_cast<int>(dacVolume) * 100 + 127) / 255);
+    uint32_t until = cogitor::hal::now_ms() + kOverlayMs;
+    if (until == 0) {
+        until = 1; // 0 is the "no overlay" sentinel
+    }
+    overlayUntil_ = until;
+    needRestore_ = false;
+}
+
+bool VolumeKeys::overlayBlocking() const noexcept
+{
+    return overlayLive(overlayUntil_);
+}
+
+bool VolumeKeys::takeOverlayRestore() noexcept
+{
+    const bool restore = needRestore_;
+    needRestore_ = false;
+    return restore;
+}
 
 bool VolumeKeys::init() noexcept
 {
@@ -347,10 +345,9 @@ void VolumeKeys::scanAll() noexcept
 
 void VolumeKeys::expireOverlay() noexcept
 {
-    const uint32_t until = g_overlayUntil.load();
-    if (until != 0 && !overlayLive(until)) {
-        g_overlayUntil.store(0);
-        g_needRestore.store(true);
+    if (overlayUntil_ != 0 && !overlayLive(overlayUntil_)) {
+        overlayUntil_ = 0;
+        needRestore_ = true;
         if (face_.ready()) {
             // Nothing else owns the strip, so hand the face back immediately.
             face_.repaint();
@@ -394,7 +391,7 @@ void VolumeKeys::step(const Key& key) noexcept
     }
     ESP_LOGI(TAG, "%s volume=%u", key.delta > 0 ? "VOL+" : "VOL-",
              static_cast<unsigned>(bus_.dacVolume()));
-    showVolumeUi(bus_.dacVolume());
+    showOverlay(bus_.dacVolume());
 }
 
 } // namespace bar

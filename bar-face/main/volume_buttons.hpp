@@ -7,7 +7,7 @@
 /// press-and-hold repeat the old service gave. The HUD itself is unchanged: it
 /// reads the panel's soft framebuffer back and blends a glass strip over it.
 ///
-/// `showVolumeUi` is also the RPC path (vol+/vol-), hence the free functions.
+/// The HUD is also driven by the vol+/vol- RPCs via showOverlay().
 /// Everything here runs on the Loop thread.
 
 #include <cstdint>
@@ -35,15 +35,6 @@ constexpr int kVolDownGpio = 39;
 /// How long the HUD keeps the bottom strip before the face is restored.
 constexpr uint32_t kOverlayMs = 1800;
 
-/// Paint the volume strip for a 0..255 DAC value and start the overlay window.
-void showVolumeUi(uint8_t dacVolume) noexcept;
-
-/// True while the overlay owns the bottom strip, so the face slideshow waits.
-bool volumeUiBlocking() noexcept;
-
-/// Consumes the one-shot "overlay just expired, redraw the face" flag.
-bool volumeUiTakeRestore() noexcept;
-
 class VolumeKeys final : public cogitor::app::Service {
 public:
     static constexpr uint32_t kScanMs = 20;
@@ -59,6 +50,15 @@ public:
     bool init() noexcept override;
     bool start() noexcept override;
     void stop() noexcept override;
+
+    /// Paint the volume strip for a 0..255 DAC value and start the overlay window.
+    void showOverlay(uint8_t dacVolume) noexcept;
+
+    /// True while the overlay owns the bottom strip, so the face slideshow waits.
+    bool overlayBlocking() const noexcept;
+
+    /// Consumes the one-shot "overlay just expired, redraw the face" flag.
+    bool takeOverlayRestore() noexcept;
 
 private:
     struct Key {
@@ -80,6 +80,8 @@ private:
     Key up_{cogitor::hal::esp32::GpioPin{kVolUpGpio}, kVolStep};
     Key down_{cogitor::hal::esp32::GpioPin{kVolDownGpio}, -kVolStep};
     cogitor::TimerId timer_id_ = 0;
+    uint32_t overlayUntil_ = 0;
+    bool needRestore_ = false;
     bool configured_ = false;
 };
 

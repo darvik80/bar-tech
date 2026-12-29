@@ -76,8 +76,4 @@ private:
     char currentAsset_[48] = {};
 };
 
-/// Process-wide face display. Bar-face has exactly one panel, shared by the UI
-/// loop and the session display task.
-FaceDisplay& faceDisplay() noexcept;
-
 } // namespace bar::display

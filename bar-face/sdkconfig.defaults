@@ -19,16 +19,13 @@ CONFIG_BAR_FACE_IOT_PRODUCT_ID="Main"
 CONFIG_BAR_FACE_IOT_DEVICE_ID="esp32-s3-ai"
 CONFIG_BAR_FACE_IOT_HOST="iot-mqtt.cogitor.dev"
 # The access token is provisioned per device: sdkconfig.defaults.local, never here.
-CONFIG_BAR_FACE_IOT_TLS=y
 CONFIG_BAR_FACE_IOT_PORT=8883
-CONFIG_BAR_FACE_IOT_TOPIC_SHORT=y
 
 # ── cogitor-iot-sdk sizing ──
 # Timers: link watcher, iot tick, session tick, volume keys, monitor, boot confirm,
 # slideshow. Listeners: NetUp/NetDown from iot, voice detection and monitor.
 CONFIG_COGITOR_LOOP_MAX_TIMERS=16
 CONFIG_COGITOR_LOOP_MAX_LISTENERS=16
-CONFIG_COGITOR_APP_MAX_SERVICES=12
 CONFIG_COGITOR_MQTT_RX_BUF=8192
 CONFIG_COGITOR_EXTRA_DISPLAY=y
 CONFIG_COGITOR_EXTRA_OTA=y
