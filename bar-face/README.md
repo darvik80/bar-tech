@@ -20,9 +20,11 @@ idf.py set-target esp32s3
 idf.py build flash monitor
 ```
 
-Requires sibling `cogitor-iot-sdk`, pulled as ESP-IDF managed components from local
-`path:` sources in `main/idf_component.yml` (one per `cogitor-*` module under
-`ports/esp32/components/`), so no `EXTRA_COMPONENT_DIRS` are needed.
+The Cogitor IoT SDK components are pulled from GitHub by the ESP-IDF component manager:
+`main/idf_component.yml` declares each `cogitor-*` module with `git:` +
+`path: ports/esp32/components/cogitor-<name>`, and the component manager resolves the
+remaining transitive modules (coap, http, motor) from the same repository. No sibling
+`cogitor-iot-sdk` checkout and no `EXTRA_COMPONENT_DIRS` are needed.
 
 ## Platform
 

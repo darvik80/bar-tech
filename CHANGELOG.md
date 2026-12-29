@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-29 — managed SDK components
+
+### Changed
+
+- `bar-face` pulls the Cogitor IoT SDK from GitHub as ESP-IDF managed components (`git:` + `path:` entries in `bar-face/main/idf_component.yml`) instead of relative sibling `path:` entries. The SDK component directories are now self-contained, so the component manager fetches each module directly and resolves the transitive `cogitor-coap`, `cogitor-http` and `cogitor-motor` dependencies from the same repository.
+
 ## 2026-12-28 — knowledge base
 
 ### Changed

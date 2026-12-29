@@ -1,26 +1,32 @@
-## Cogitor IoT SDK is pulled as managed components from the sibling checkout.
-## Local `path:` sources are used in place (never copied into managed_components),
-## which keeps the SDK's relative SRCS working and the build git-friendly.
+## Cogitor IoT SDK components are pulled from GitHub by the ESP-IDF component manager.
+## Transitive cogitor-* dependencies (coap, http, motor) come from the same repo.
 dependencies:
   idf: ">=5.5"
   cogitor-core:
-    version: "1.0.0"
-    path: ../../../../cogitor-iot-sdk/ports/esp32/components/cogitor-core
+    git: https://github.com/darvik80/cogitor-iot-sdk.git
+    path: ports/esp32/components/cogitor-core
+    version: master
   cogitor-esp32:
-    version: "1.0.0"
-    path: ../../../../cogitor-iot-sdk/ports/esp32/components/cogitor-esp32
+    git: https://github.com/darvik80/cogitor-iot-sdk.git
+    path: ports/esp32/components/cogitor-esp32
+    version: master
   cogitor-mqtt:
-    version: "1.0.0"
-    path: ../../../../cogitor-iot-sdk/ports/esp32/components/cogitor-mqtt
+    git: https://github.com/darvik80/cogitor-iot-sdk.git
+    path: ports/esp32/components/cogitor-mqtt
+    version: master
   cogitor-iot:
-    version: "1.0.0"
-    path: ../../../../cogitor-iot-sdk/ports/esp32/components/cogitor-iot
+    git: https://github.com/darvik80/cogitor-iot-sdk.git
+    path: ports/esp32/components/cogitor-iot
+    version: master
   cogitor-app:
-    version: "1.0.0"
-    path: ../../../../cogitor-iot-sdk/ports/esp32/components/cogitor-app
+    git: https://github.com/darvik80/cogitor-iot-sdk.git
+    path: ports/esp32/components/cogitor-app
+    version: master
   cogitor-display:
-    version: "1.0.0"
-    path: ../../../../cogitor-iot-sdk/ports/esp32/components/cogitor-display
+    git: https://github.com/darvik80/cogitor-iot-sdk.git
+    path: ports/esp32/components/cogitor-display
+    version: master
   cogitor-ota:
-    version: "1.0.0"
-    path: ../../../../cogitor-iot-sdk/ports/esp32/components/cogitor-ota
+    git: https://github.com/darvik80/cogitor-iot-sdk.git
+    path: ports/esp32/components/cogitor-ota
+    version: master

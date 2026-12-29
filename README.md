@@ -1,6 +1,6 @@
 # bar-tech
 
-Lives under **embed-dev** (`embed-dev/bar-tech/`). ESP32-S3 face/voice (`bar-face`) + Rust business core (`bar-core`). Device cloud path: Cogitor **iot-platform** MQTT (see `docs/`). Firmware builds on the sibling `../cogitor-iot-sdk`, whose ESP32 components are pulled by path from `ports/esp32/components/`.
+Lives under **embed-dev** (`embed-dev/bar-tech/`). ESP32-S3 face/voice (`bar-face`) + Rust business core (`bar-core`). Device cloud path: Cogitor **iot-platform** MQTT (see `docs/`). Firmware builds on `cogitor-iot-sdk`, whose ESP32 components are pulled from GitHub as ESP-IDF managed components (`git:` + `path:` entries in `bar-face/main/idf_component.yml`).
 
 `bar-face` runs on the SDK's app and loop services, draws its face through `cogitor-display` plus a local `bar_display` asset component, reads the volume buttons through the SDK's ESP32 HAL, and keeps RTOS and buffer helpers in `bar_support`. The microphone keeps a pre-roll in PSRAM, and the first uplink starts with that pre-roll so the beginning of speech is kept. Audio is streamed until silence marks the end of speech. `bar-core` can send the listening stream to sherpa-onnx for streaming recognition and rotates recorded WAV files.
 
